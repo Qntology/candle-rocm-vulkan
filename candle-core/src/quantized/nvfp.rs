@@ -1322,7 +1322,7 @@ impl NvfpWeight {
                                     false,
                                 ));
                             }
-                        } else if m <= 64 {
+                        } else if m <= 16 {
                             let fname = match self.layout.format {
                                 NvfpFormat::Nvfp4 => format!("w8a16_nvfp4_tile16_{sfx}"),
                                 NvfpFormat::Nvfp8 => format!("w8a16_nvfp8_tile16_{sfx}"),
@@ -2030,7 +2030,7 @@ mod tests {
                 let qg = NvfpWeight::quantize_with_importance_onto(&w, fmt, None, &dev)?;
                 let uc = NvfpWeight::quantize_with_importance_onto(&u, fmt, None, &cpu)?;
                 let ug = NvfpWeight::quantize_with_importance_onto(&u, fmt, None, &dev)?;
-                for m in [1usize, 4usize, 17usize, 64usize, 96usize] {
+                for m in [1usize, 4usize, 16usize, 17usize, 64usize, 96usize] {
                     let x_data: Vec<f32> = (0..m * cols)
                         .map(|i| (((i * 19 + 5) % 53) as f32 - 26.0) * 0.05)
                         .collect();
@@ -2041,8 +2041,13 @@ mod tests {
                     let num = (&yg - &yc)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
                     let den = yc.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt().max(1e-6);
                     let rel = num / den;
-                    // M <= 64 executes exact F32 matvec / tile16 (< 1e-4); M > 64 uses BF16 TC tile GEMM.
-                    let tol = if m > 64 { 1e-2 } else { 1e-4 };
+                    // M <= TILE16_MAX_ROWS (16) executes exact F32 matvec / tile16 (< 1e-4);
+                    // M > 16 uses BF16 Tensor Core tile GEMM (< 1e-2).
+                    let tol = if m > crate::quantized::w8a16::TILE16_MAX_ROWS {
+                        1e-2
+                    } else {
+                        1e-4
+                    };
                     assert!(rel < tol, "{fmt:?} ({rows}x{cols}) CUDA M={m} rel_err={rel} >= {tol}");
 
                     if m <= 8 {

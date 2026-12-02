@@ -1203,7 +1203,7 @@ mod rocm_impl {
             &mut args_fwht,
         )?;
 
-        if m > 8 && m <= 64 {
+        if m > 8 && m <= 16 {
             if let Ok(f_t16) = dev.get_func(Module::Bonsai, "bonsai_q2_0_g128_tile16_f32") {
                 let mut args_t16 = LaunchArgs::new();
                 args_t16
@@ -1466,7 +1466,7 @@ mod tests {
         let bw_gpu = BonsaiQ2Weight::from_raw(&blocks, &sign_bits, n, k, &dev)?;
         let bu_gpu = BonsaiQ2Weight::from_raw(&blocks_u, &sign_bits, n, k, &dev)?;
 
-        for rows in [1usize, 5usize, 17usize, 64usize, 96usize] {
+        for rows in [1usize, 5usize, 16usize, 17usize, 64usize, 96usize] {
             let x_slice = &x[..rows * k];
             let xc = Tensor::from_vec(x_slice.to_vec(), (rows, k), &Device::Cpu)?;
             let xg = xc.to_device(&dev)?;
@@ -1477,7 +1477,11 @@ mod tests {
                 .flatten_all()?
                 .to_vec1::<f32>()?;
             let err = rel_err(&yg, &yc);
-            let tol = if rows > 64 { 1e-2 } else { 1e-4 };
+            let tol = if rows > crate::quantized::w8a16::TILE16_MAX_ROWS {
+                1e-2
+            } else {
+                1e-4
+            };
             assert!(err < tol, "CUDA Bonsai M={rows} rel_err={err} >= {tol}");
 
             if rows <= 8 {
