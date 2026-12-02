@@ -651,6 +651,7 @@ impl BonsaiQ2Weight {
 #[cfg(feature = "cuda")]
 mod cuda_impl {
     use crate::cuda_backend::{CudaDevice, CudaStorage, WrapErr};
+    use crate::quantized::w8a16;
     use crate::{bail, Result, Tensor};
     use cudarc::driver::{CudaFunction, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 
@@ -722,6 +723,45 @@ mod cuda_impl {
             unsafe { b.launch(lc_fwht) }.w()?;
         }
 
+        let tc_dt = if m > 8 {
+            w8a16::tensor_core_gemm_dtype(dev)
+        } else {
+            crate::DType::F32
+        };
+        if m > 8 && tc_dt != crate::DType::F32 {
+            let x_rot_st = CudaStorage::wrap_cuda_slice(x_rot, dev.clone());
+            let x_rot_t = crate::tensor::from_storage(
+                crate::Storage::Cuda(x_rot_st),
+                (m, k),
+                crate::op::BackpropOp::none(),
+                false,
+            );
+            let x_tc = x_rot_t.to_dtype(tc_dt)?;
+            drop(x_rot_t);
+            let (xtc_st, xtc_l) = x_tc.storage_and_layout();
+            let crate::Storage::Cuda(xtc_cs) = &*xtc_st else {
+                bail!("Bonsai CUDA: converted tensor not on CUDA");
+            };
+            let tile_rows = (w8a16::dequant_tile_bytes() / (k * 2).max(1)).clamp(1, n);
+            let out_st = w8a16::gemm_tiles_f32_out(
+                dev,
+                xtc_cs,
+                xtc_l.start_offset(),
+                m,
+                n,
+                k,
+                tile_rows,
+                |row0, nrows| dequant_rows_16(dev, b_slice, k, row0, nrows, tc_dt),
+            )?;
+            let _ = x_view.device_ptr(&stream);
+            return Ok(Some(crate::tensor::from_storage(
+                crate::Storage::Cuda(out_st),
+                (m, n),
+                crate::op::BackpropOp::none(),
+                false,
+            )));
+        }
+
         {
             let lc_mm = LaunchConfig {
                 grid_dim: (n.div_ceil(4) as u32, m.div_ceil(4) as u32, 1),
@@ -749,6 +789,67 @@ mod cuda_impl {
             crate::op::BackpropOp::none(),
             false,
         )))
+    }
+
+    fn dequant_rows_16(
+        dev: &CudaDevice,
+        b_slice: &cudarc::driver::CudaSlice<u8>,
+        k: usize,
+        row0: usize,
+        nrows: usize,
+        out_dt: crate::DType,
+    ) -> Result<CudaStorage> {
+        let (tag, name, inst) = match out_dt {
+            crate::DType::BF16 => (
+                14u64,
+                "bonsai_q2_0_g128_dq_rows_bf16",
+                "BONSAI_Q2_DEQUANT_ROWS_16_KERNEL(bonsai_q2_0_g128_dq_rows_bf16, b_f2bf)",
+            ),
+            crate::DType::F16 => (
+                15u64,
+                "bonsai_q2_0_g128_dq_rows_f16",
+                "BONSAI_Q2_DEQUANT_ROWS_16_KERNEL(bonsai_q2_0_g128_dq_rows_f16, b_f2h)",
+            ),
+            other => bail!("Bonsai CUDA dequant_rows_16: unsupported dtype {other:?}"),
+        };
+        let f_dq = get_func(dev, tag, name, inst)?;
+        let stream = dev.cuda_stream();
+        let total = nrows * (k / 128);
+        let (row0_i, nrows_i, k_i) = (row0 as i32, nrows as i32, k as i32);
+        let lc = LaunchConfig {
+            grid_dim: (total.div_ceil(256).clamp(1, 65535) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        match out_dt {
+            crate::DType::BF16 => {
+                let mut out = unsafe { dev.alloc::<half::bf16>((nrows * k).max(1))? };
+                if nrows > 0 && k > 0 {
+                    let mut b = stream.launch_builder(&f_dq);
+                    b.arg(b_slice)
+                        .arg(&mut out)
+                        .arg(&row0_i)
+                        .arg(&nrows_i)
+                        .arg(&k_i);
+                    unsafe { b.launch(lc) }.w()?;
+                }
+                Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+            }
+            crate::DType::F16 => {
+                let mut out = unsafe { dev.alloc::<half::f16>((nrows * k).max(1))? };
+                if nrows > 0 && k > 0 {
+                    let mut b = stream.launch_builder(&f_dq);
+                    b.arg(b_slice)
+                        .arg(&mut out)
+                        .arg(&row0_i)
+                        .arg(&nrows_i)
+                        .arg(&k_i);
+                    unsafe { b.launch(lc) }.w()?;
+                }
+                Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+            }
+            _ => unreachable!(),
+        }
     }
 
     pub fn dequant_rotated(
@@ -972,7 +1073,7 @@ mod tests {
         let Ok(dev) = Device::new_cuda(0) else {
             return Ok(());
         };
-        let (m, n, k) = (5usize, 130usize, 512usize);
+        let (m, n, k) = (64usize, 130usize, 512usize);
         let x = det(m * k, 11);
         let w = det(n * k, 22);
         let sign_bits: Vec<u8> = (0..k / 8).map(|i| ((i * 53 + 7) & 0xFF) as u8).collect();
@@ -990,7 +1091,7 @@ mod tests {
         let bw_cpu = BonsaiQ2Weight::from_raw(&blocks, &sign_bits, n, k, &Device::Cpu)?;
         let bw_gpu = BonsaiQ2Weight::from_raw(&blocks, &sign_bits, n, k, &dev)?;
 
-        for rows in [1usize, 5usize] {
+        for rows in [1usize, 5usize, 17usize, 64usize] {
             let x_slice = &x[..rows * k];
             let xc = Tensor::from_vec(x_slice.to_vec(), (rows, k), &Device::Cpu)?;
             let xg = xc.to_device(&dev)?;
@@ -1001,7 +1102,8 @@ mod tests {
                 .flatten_all()?
                 .to_vec1::<f32>()?;
             let err = rel_err(&yg, &yc);
-            assert!(err < 1e-4, "CUDA Bonsai M={rows} rel_err={err}");
+            let tol = if rows > 8 { 1e-2 } else { 1e-4 };
+            assert!(err < tol, "CUDA Bonsai M={rows} rel_err={err} >= {tol}");
         }
         let dqc = bw_cpu.dequantize_rotated()?.flatten_all()?.to_vec1::<f32>()?;
         let dqg = bw_gpu

@@ -677,7 +677,74 @@ AX_DEV void rope_kv_write_indirect_impl(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5) Numerically stable 2-pass shifted centered-variance LayerNorm (BUG(LN-1))
+// Grid: (rows, 1, 1), Block: (DEC_NT, 1, 1), Dynamic SMEM: DEC_NT * 4 bytes
+// ---------------------------------------------------------------------------
+template <typename TX>
+AX_DEV void layernorm_2p_impl(
+    const TX *src,
+    const TX *alpha,
+    const TX *beta,
+    TX *dst,
+    ax_u32 rows,
+    ax_u32 D,
+    float eps
+) {
+    const ax_u32 row = AX_BID_X;
+    if (row >= rows || D == 0u) return;
+
+    float *smem = ax_smem();
+    const ax_u64 base = (ax_u64)row * (ax_u64)D;
+
+    float x0 = ax_load(src, base);
+    if ((ax_f2u(x0) & 0x7f800000u) == 0x7f800000u) {
+        x0 = 0.0f;
+    }
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    ax_u32 step_idx = 0u;
+    for (ax_u32 col = AX_TID; col < D; col += DEC_NT, ++step_idx) {
+        const float v = ax_load(src, base + col) - x0;
+        switch (step_idx & 3u) {
+            case 0u: s0 += v; break;
+            case 1u: s1 += v; break;
+            case 2u: s2 += v; break;
+            default: s3 += v; break;
+        }
+    }
+    const float local_sum = (s0 + s1) + (s2 + s3);
+    const float total_sum = ax_block_sum<DEC_NT>(local_sum, smem);
+    const float delta_mean = total_sum / (float)D;
+
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    step_idx = 0u;
+    for (ax_u32 col = AX_TID; col < D; col += DEC_NT, ++step_idx) {
+        const float d = (ax_load(src, base + col) - x0) - delta_mean;
+        switch (step_idx & 3u) {
+            case 0u: v0 = fmaf(d, d, v0); break;
+            case 1u: v1 = fmaf(d, d, v1); break;
+            case 2u: v2 = fmaf(d, d, v2); break;
+            default: v3 = fmaf(d, d, v3); break;
+        }
+    }
+    const float local_var = (v0 + v1) + (v2 + v3);
+    const float total_var = ax_block_sum<DEC_NT>(local_var, smem);
+    const float inv_std = 1.0f / sqrtf(total_var / (float)D + eps);
+
+    for (ax_u32 col = AX_TID; col < D; col += DEC_NT) {
+        const float d = (ax_load(src, base + col) - x0) - delta_mean;
+        const float y = (d * inv_std) * ax_load(alpha, col) + ax_load(beta, col);
+        ax_store(dst, base + col, y);
+    }
+}
+
 #define DEC_OPS_INSTANTIATE(SFX, TX) \
+AX_KERNEL void AX_BOUNDS(DEC_NT) layernorm_2p_##SFX( \
+    const TX *src, const TX *alpha, const TX *beta, TX *dst, \
+    ax_u32 rows, ax_u32 D, float eps) { \
+    layernorm_2p_impl<TX>(src, alpha, beta, dst, rows, D, eps); \
+} \
 AX_KERNEL void AX_BOUNDS(DEC_NT) res_rmsnorm_##SFX( \
     const TX *x, const TX *delta, const float *w, TX *r_out, TX *y_out, \
     ax_u32 rows, ax_u32 D, float eps, ax_u32 flags) { \

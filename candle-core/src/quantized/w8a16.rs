@@ -578,6 +578,90 @@ pub fn prefill_gemm_mode() -> PrefillGemm {
     })
 }
 
+/// Best Tensor Core operand dtype for `M > 8` tiled GEMM on `dev`:
+/// * `sm_80+` (Ampere/Ada/Hopper/Blackwell): `BF16` (wide dynamic range matches BF16-trained weights, zero FP16 > 65504 overflow)
+/// * `sm_75` (Turing): `F16` Tensor Core
+/// * `< sm_75`: `F32` (no Tensor Core fallback)
+pub fn tensor_core_gemm_dtype(dev: &CudaDevice) -> DType {
+    let (major, minor) = dev.compute_cap();
+    if major >= 8 {
+        DType::BF16
+    } else if major == 7 && minor >= 5 {
+        DType::F16
+    } else {
+        DType::F32
+    }
+}
+
+/// `y = x · Wᵀ` in `F32` for `F16` / `BF16` input `x [rows × k]` and weight tiles
+/// `tile(row0, nrows)` produced in the same 16-bit dtype as `x`, using `CUBLAS_COMPUTE_32F`
+/// Tensor Core GEMM (`GemmKind::F32Out`) with `exact_blas()` (no reduced-precision split-k).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_tiles_f32_out(
+    dev: &CudaDevice,
+    x: &CudaStorage,
+    x_off: usize,
+    rows: usize,
+    n: usize,
+    k: usize,
+    tile_rows: usize,
+    mut tile: impl FnMut(usize, usize) -> Result<CudaStorage>,
+) -> Result<CudaStorage> {
+    use crate::backend::BackendStorage;
+    use cudarc::driver::{DevicePtr, DevicePtrMut};
+    let dtype = x.dtype();
+    if !matches!(dtype, DType::F16 | DType::BF16) {
+        bail!("w8a16 gemm_tiles_f32_out: expected F16/BF16 input, got {dtype:?}");
+    }
+    if rows == 0 || n == 0 || k == 0 || tile_rows == 0 {
+        bail!("w8a16 gemm_tiles_f32_out: empty problem rows={rows} n={n} k={k} tile={tile_rows}");
+    }
+    let max = i32::MAX as usize;
+    if rows > max || n > max || k > max {
+        bail!("w8a16 gemm_tiles_f32_out: shape rows={rows} n={n} k={k} too large");
+    }
+    let stream = dev.cuda_stream();
+    macro_rules! run_tc {
+        ($s:expr, $variant:ident) => {{
+            let xv = $s.slice(x_off..x_off + rows * k);
+            let mut out = unsafe { dev.alloc::<f32>(rows * n)? };
+            let mut n0 = 0usize;
+            while n0 < n {
+                let tn = tile_rows.min(n - n0);
+                let w = tile(n0, tn)?;
+                let CudaStorageSlice::$variant(wv) = &w.slice else {
+                    bail!(
+                        "w8a16 gemm_tiles_f32_out: weight tile is {:?}, expected {dtype:?}",
+                        w.dtype()
+                    )
+                };
+                if wv.len() < tn * k {
+                    bail!(
+                        "w8a16 gemm_tiles_f32_out: weight tile has {} values, expected {}",
+                        wv.len(),
+                        tn * k
+                    )
+                }
+                {
+                    let (a, _ga) = wv.device_ptr(&stream);
+                    let (b, _gb) = xv.device_ptr(&stream);
+                    let (c, _gc) = out.device_ptr_mut(&stream);
+                    let c = c + (n0 * std::mem::size_of::<f32>()) as u64;
+                    unsafe { gemm_ex(dev, dtype, GemmKind::F32Out, tn, rows, k, a, b, c, n) }?;
+                }
+                drop(w);
+                n0 += tn;
+            }
+            Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+        }};
+    }
+    match &x.slice {
+        CudaStorageSlice::F16(s) => run_tc!(s, F16),
+        CudaStorageSlice::BF16(s) => run_tc!(s, BF16),
+        _ => unreachable!(),
+    }
+}
+
 /// `y = x · Wᵀ` for the `rows × k` contiguous input `x` starting at element `x_off` and an
 /// `n × k` weight produced by `tile(row0, nrows)` as dense row tiles of at most `tile_rows`
 /// rows in the dtype of `x` (f32 / f16 / bf16). A tile is freed (stream ordered) as soon as its
@@ -794,7 +878,7 @@ unsafe fn gemm_ex(
     };
     let (tn_i, rows_i, k_i) = (tn as i32, rows as i32, k as i32);
     let exact_handle_guard;
-    let blas_handle = if kind == GemmKind::Exact && dtype != DType::F32 {
+    let blas_handle = if matches!(kind, GemmKind::Exact | GemmKind::F32Out) && dtype != DType::F32 {
         exact_handle_guard = dev.exact_blas()?;
         *exact_handle_guard.handle()
     } else {
