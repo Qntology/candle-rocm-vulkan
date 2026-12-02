@@ -20,6 +20,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod accel;
+pub(crate) mod bonsai;
 pub(crate) mod decoder_ops;
 pub(crate) mod delta_rule;
 mod lm_head;

@@ -26,7 +26,7 @@ pub use config::{
     FLASH_ATTN_COMPILED, TURBO_QUANT_COMPILED,
 };
 pub use formats::{row_layout, QuantFormat, RowLayout};
-pub use profile::{profile, AccelBackend, AccelProfile};
+pub use profile::{profile, AccelBackend, AccelProfile, NvidiaGen};
 
 /// Minimum payload size (4 MiB) for routing host-to-device uploads through a pinned
 /// staging buffer + non-blocking copy stream. Smaller transfers bypass pinned staging

@@ -24,6 +24,15 @@ impl CudaDevice {
     }
 }
 
+fn dtype_suffix(dtype: DType) -> Result<&'static str> {
+    match dtype {
+        DType::F32 => Ok("f32"),
+        DType::F16 => Ok("f16"),
+        DType::BF16 => Ok("bf16"),
+        d => bail!("decoder_ops: unsupported dtype {d:?} on the CUDA backend"),
+    }
+}
+
 fn res_rmsnorm_name(dtype: DType) -> Result<&'static str> {
     match dtype {
         DType::F32 => Ok("res_rmsnorm_f32"),
@@ -124,6 +133,7 @@ impl CudaStorage {
     ) -> Result<(Option<Self>, Self)> {
         use crate::backend::BackendStorage;
         let dtype = self.dtype();
+        let sfx = dtype_suffix(dtype)?;
         let _ = res_rmsnorm_name(dtype)?; // dtype check; the kernel name below also picks the multi-row variant
         let dev = &self.device;
         let mut r_slice = if write_residual {
@@ -215,6 +225,7 @@ impl CudaStorage {
     ) -> Result<Self> {
         use crate::backend::BackendStorage;
         let dtype = self.dtype();
+        let sfx = dtype_suffix(dtype)?;
         let _ = res_rmsnorm_name(dtype)?; // dtype check; the kernel name below also picks the multi-row variant
         let dev = self.device.clone();
         let mut y_slice = alloc(&dev, dtype, rows * d)?;
