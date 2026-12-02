@@ -18,17 +18,27 @@ typedef unsigned char b_u8;
 typedef unsigned short b_u16;
 typedef unsigned int b_u32;
 
+struct __align__(8) b_u2 {
+    b_u32 x, y;
+};
+struct __align__(16) b_f4 {
+    float x, y, z, w;
+};
+
 #define B_DEV __device__ __forceinline__
 #define BONSAI_INV_SQRT_128 0.08838834764831845f
 
-B_DEV float b_warp32_sum(float v) {
+B_DEV float b_shfl_xor(float v, int off) {
 #if B_IS_HIP
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    return __shfl_xor(v, off, 32);
 #else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return __shfl_xor_sync(0xffffffffu, v, off);
 #endif
+}
+
+B_DEV float b_warp32_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += b_shfl_xor(v, off);
     return v;
 }
 
@@ -50,16 +60,16 @@ B_DEV float b_h2f(b_u16 h) {
 #endif
 
 B_DEV float b_apply_code(b_u32 c, float x) {
-    // 0 -> 0.0f, 1 -> +x, 2 -> -x, 3 -> 0.0f (zero multiplication)
-    const b_u32 nz = (c ^ (c >> 1)) & 1u;
-    if (!nz) return 0.0f;
+    // 0 -> 0.0f, 1 -> +x, 2 -> -x, 3 -> 0.0f (branchless bitwise, zero multiplication)
+    const b_u32 nz_mask = 0u - ((c ^ (c >> 1)) & 1u);
     const b_u32 sign_bit = (c & 2u) << 30;
-    return __uint_as_float(__float_as_uint(x) ^ sign_bit);
+    return __uint_as_float((__float_as_uint(x) ^ sign_bit) & nz_mask);
 }
 
 // Grid:  (K / 128, M, 1)
-// Block: (64, 1, 1)
-// Computes x_rot[M, K] = H_128(s * x) where bit j of sign_bits (1 -> -1, 0 -> +1) signs element j.
+// Block: (64, 1, 1) -> 2 warps of 32 lanes.
+// Computes x_rot[M, K] = H_128(s * x) using register warp shuffles for stages 0..4, in-thread
+// butterfly for stage 5, and a single __syncthreads() across the two warps for stage 6.
 #define BONSAI_FWHT128_KERNEL(name)                                                               \
     extern "C" __global__ void __launch_bounds__(64)                                              \
         name(const float *__restrict__ x, const b_u8 *__restrict__ sign_bits,                     \
@@ -69,31 +79,31 @@ B_DEV float b_apply_code(b_u32 c, float x) {
         const int row = (int)blockIdx.y;                                                          \
         const int tid = (int)threadIdx.x;                                                         \
         if (row >= M || blk_k >= K) return;                                                       \
+        const int warp = tid >> 5;                                                                \
+        const int lane = tid & 31;                                                                \
         const size_t row_off = (size_t)row * (size_t)K + (size_t)blk_k;                           \
         const float *xr = x + row_off;                                                            \
         float *orow = x_rot + row_off;                                                            \
-        const int i0 = tid;                                                                       \
-        const int i1 = tid + 64;                                                                  \
+        const int i0 = (warp << 6) + lane;                                                        \
+        const int i1 = i0 + 32;                                                                   \
         const int g0 = blk_k + i0;                                                                \
         const int g1 = blk_k + i1;                                                                \
         const b_u32 b0 = (sign_bits[g0 >> 3] >> (g0 & 7)) & 1u;                                   \
         const b_u32 b1 = (sign_bits[g1 >> 3] >> (g1 & 7)) & 1u;                                   \
-        s[i0] = b0 ? -xr[i0] : xr[i0];                                                            \
-        s[i1] = b1 ? -xr[i1] : xr[i1];                                                            \
-        __syncthreads();                                                                          \
-        for (int st = 0; st < 6; ++st) {                                                          \
-            const int h = 1 << st;                                                                \
-            const int pair = tid & (h - 1);                                                       \
-            const int grp = tid >> st;                                                            \
-            const int p0 = grp * (2 * h) + pair;                                                  \
-            const int p1 = p0 + h;                                                                \
-            const float a = s[p0];                                                                \
-            const float b = s[p1];                                                                \
-            __syncthreads();                                                                      \
-            s[p0] = a + b;                                                                        \
-            s[p1] = a - b;                                                                        \
-            __syncthreads();                                                                      \
+        float v0 = b0 ? -xr[i0] : xr[i0];                                                         \
+        float v1 = b1 ? -xr[i1] : xr[i1];                                                         \
+        for (int h = 1; h <= 16; h <<= 1) {                                                       \
+            const float p0 = b_shfl_xor(v0, h);                                                   \
+            const float p1 = b_shfl_xor(v1, h);                                                   \
+            const bool hi = (lane & h) != 0;                                                      \
+            v0 = hi ? (p0 - v0) : (v0 + p0);                                                      \
+            v1 = hi ? (p1 - v1) : (v1 + p1);                                                      \
         }                                                                                         \
+        const float a32 = v0 + v1;                                                                \
+        const float b32 = v0 - v1;                                                                \
+        s[i0] = a32;                                                                              \
+        s[i1] = b32;                                                                              \
+        __syncthreads();                                                                          \
         const float a = s[tid];                                                                   \
         const float b = s[tid + 64];                                                              \
         orow[tid] = (a + b) * BONSAI_INV_SQRT_128;                                                \
@@ -166,26 +176,27 @@ B_DEV float b_apply_code(b_u32 c, float x) {
         }                                                                                         \
     }
 
-// Grid:  (clamp(ceil(N * (K / 128) / 256), 1, 65535), 1, 1)
-// Block: (256, 1, 1)
-// Dequantizes Q2_0_G128 blocks `[N, (K/128)*34]` into rotated F32 weights `[N, K]`.
+// Grid:  (clamp(ceil(N * (K / 128) / 8), 1, 65535), 1, 1)
+// Block: (256, 1, 1) -> 8 warps of 32 lanes, 1 warp per 128-element Q2_0_G128 block.
+// Coalesced 32-byte block read + 128-byte coalesced float4 output store.
 #define BONSAI_Q2_DEQUANT_KERNEL(name)                                                            \
     extern "C" __global__ void __launch_bounds__(256)                                             \
         name(const b_u8 *__restrict__ blocks, float *__restrict__ out, int N, int K) {            \
         const int nb = K >> 7;                                                                    \
         const size_t total = (size_t)N * (size_t)nb;                                              \
-        for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;             \
-             idx += (size_t)gridDim.x * blockDim.x) {                                             \
+        const int wg = (int)(threadIdx.x >> 5);                                                   \
+        const int lane = (int)(threadIdx.x & 31);                                                 \
+        for (size_t idx = (size_t)blockIdx.x * 8u + (size_t)wg; idx < total;                      \
+             idx += (size_t)gridDim.x * 8u) {                                                     \
             const b_u8 *blk = blocks + idx * 34u;                                                 \
             const float d = b_h2f((b_u16)((b_u32)blk[0] | ((b_u32)blk[1] << 8)));                 \
-            float *dst = out + idx * 128u;                                                        \
-            for (int bi = 0; bi < 32; ++bi) {                                                     \
-                const b_u32 qb = blk[2 + bi];                                                     \
-                dst[bi * 4 + 0] = b_apply_code(qb & 3u, d);                                       \
-                dst[bi * 4 + 1] = b_apply_code((qb >> 2) & 3u, d);                                \
-                dst[bi * 4 + 2] = b_apply_code((qb >> 4) & 3u, d);                                \
-                dst[bi * 4 + 3] = b_apply_code((qb >> 6) & 3u, d);                                \
-            }                                                                                     \
+            const b_u32 qb = blk[2 + lane];                                                       \
+            b_f4 f4;                                                                              \
+            f4.x = b_apply_code(qb & 3u, d);                                                      \
+            f4.y = b_apply_code((qb >> 2) & 3u, d);                                               \
+            f4.z = b_apply_code((qb >> 4) & 3u, d);                                               \
+            f4.w = b_apply_code((qb >> 6) & 3u, d);                                               \
+            *reinterpret_cast<b_f4 *>(out + idx * 128u + (size_t)lane * 4u) = f4;                 \
         }                                                                                         \
     }
 
@@ -218,10 +229,9 @@ B_DEV b_u16 b_f2bf(float f) {
     return (b_u16)(u >> 16);
 }
 
-// Grid:  (clamp(ceil(nrows * (K / 128) / 256), 1, 65535), 1, 1)
-// Block: (256, 1, 1)
-// Dequantizes row range `[row0..row0 + nrows)` of Q2_0_G128 blocks `[N, (K/128)*34]` into
-// BF16 / F16 row-major `[nrows, K]` for tiled Tensor Core GEMM.
+// Grid:  (clamp(ceil(nrows * (K / 128) / 8), 1, 65535), 1, 1)
+// Block: (256, 1, 1) -> 8 warps of 32 lanes, 1 warp per 128-element block.
+// Coalesced uint2 (8-byte) store of 4 contiguous BF16 / F16 outputs per lane.
 #define BONSAI_Q2_DEQUANT_ROWS_16_KERNEL(name, CVT_FN)                                            \
     extern "C" __global__ void __launch_bounds__(256)                                             \
         name(const b_u8 *__restrict__ blocks, b_u16 *__restrict__ out, int row0, int nrows,       \
@@ -229,17 +239,110 @@ B_DEV b_u16 b_f2bf(float f) {
         const int nb = K >> 7;                                                                    \
         const size_t total = (size_t)nrows * (size_t)nb;                                          \
         const b_u8 *base = blocks + (size_t)row0 * (size_t)nb * 34u;                              \
-        for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;             \
-             idx += (size_t)gridDim.x * blockDim.x) {                                             \
+        const int wg = (int)(threadIdx.x >> 5);                                                   \
+        const int lane = (int)(threadIdx.x & 31);                                                 \
+        for (size_t idx = (size_t)blockIdx.x * 8u + (size_t)wg; idx < total;                      \
+             idx += (size_t)gridDim.x * 8u) {                                                     \
             const b_u8 *blk = base + idx * 34u;                                                   \
             const float d = b_h2f((b_u16)((b_u32)blk[0] | ((b_u32)blk[1] << 8)));                 \
-            b_u16 *dst = out + idx * 128u;                                                        \
-            for (int bi = 0; bi < 32; ++bi) {                                                     \
-                const b_u32 qb = blk[2 + bi];                                                     \
-                dst[bi * 4 + 0] = CVT_FN(b_apply_code(qb & 3u, d));                               \
-                dst[bi * 4 + 1] = CVT_FN(b_apply_code((qb >> 2) & 3u, d));                        \
-                dst[bi * 4 + 2] = CVT_FN(b_apply_code((qb >> 4) & 3u, d));                        \
-                dst[bi * 4 + 3] = CVT_FN(b_apply_code((qb >> 6) & 3u, d));                        \
+            const b_u32 qb = blk[2 + lane];                                                       \
+            const b_u16 h0 = CVT_FN(b_apply_code(qb & 3u, d));                                    \
+            const b_u16 h1 = CVT_FN(b_apply_code((qb >> 2) & 3u, d));                             \
+            const b_u16 h2 = CVT_FN(b_apply_code((qb >> 4) & 3u, d));                             \
+            const b_u16 h3 = CVT_FN(b_apply_code((qb >> 6) & 3u, d));                             \
+            b_u2 u;                                                                               \
+            u.x = (b_u32)h0 | ((b_u32)h1 << 16);                                                  \
+            u.y = (b_u32)h2 | ((b_u32)h3 << 16);                                                  \
+            *reinterpret_cast<b_u2 *>(out + idx * 128u + (size_t)lane * 4u) = u;                  \
+        }                                                                                         \
+    }
+
+// Grid:  (ceil(N / 4), ceil(M / 16), 1)
+// Block: (128, 1, 1) -> 4 warps of 32 lanes, 1 output row x up to 16 input rows per warp.
+// On-chip exact F32 accumulation for 8 < M <= 64 (zero dequant staging buffer, zero BF16 cast).
+#define BONSAI_Q2_TILE16_KERNEL(name)                                                             \
+    extern "C" __global__ void __launch_bounds__(128)                                             \
+        name(const float *__restrict__ x_rot, const b_u8 *__restrict__ blocks,                    \
+             float *__restrict__ y, int M, int N, int K) {                                        \
+        const int tid = (int)threadIdx.x;                                                         \
+        const int wg = tid >> 5;                                                                  \
+        const int lane = tid & 31;                                                                \
+        const int out_row = (int)blockIdx.x * 4 + wg;                                             \
+        const int m_base = (int)blockIdx.y * 16;                                                  \
+        if (out_row >= N || m_base >= M) return;                                                  \
+        const int tm = (M - m_base < 16) ? (M - m_base) : 16;                                     \
+        const int nb = K >> 7;                                                                    \
+        const b_u8 *wrow = blocks + (size_t)out_row * (size_t)nb * 34u;                           \
+        const float *x_base = x_rot + (size_t)m_base * (size_t)K + (size_t)lane * 4u;             \
+        float acc[16];                                                                            \
+        for (int m = 0; m < 16; ++m) acc[m] = 0.0f;                                               \
+        for (int bi = 0; bi < nb; ++bi) {                                                         \
+            const b_u8 *blk = wrow + (size_t)bi * 34u;                                            \
+            const float d = b_h2f((b_u16)((b_u32)blk[0] | ((b_u32)blk[1] << 8)));                 \
+            const b_u32 qbyte = blk[2 + lane];                                                    \
+            const b_u32 c0 = qbyte & 3u;                                                          \
+            const b_u32 c1 = (qbyte >> 2) & 3u;                                                   \
+            const b_u32 c2 = (qbyte >> 4) & 3u;                                                   \
+            const b_u32 c3 = (qbyte >> 6) & 3u;                                                   \
+            const float *xr = x_base + (size_t)bi * 128u;                                         \
+            for (int m = 0; m < tm; ++m) {                                                        \
+                const b_f4 v = *reinterpret_cast<const b_f4 *>(xr + (size_t)m * (size_t)K);       \
+                const float s = b_apply_code(c0, v.x) + b_apply_code(c1, v.y)                     \
+                              + b_apply_code(c2, v.z) + b_apply_code(c3, v.w);                    \
+                acc[m] = fmaf(d, s, acc[m]);                                                      \
             }                                                                                     \
+        }                                                                                         \
+        for (int m = 0; m < tm; ++m) {                                                            \
+            const float s = b_warp32_sum(acc[m]);                                                 \
+            if (lane == 0) y[(size_t)(m_base + m) * (size_t)N + out_row] = s;                     \
+        }                                                                                         \
+    }
+
+// Grid:  (ceil(N / 4), 1, 1)
+// Block: (128, 1, 1) -> 4 warps of 32 lanes, M <= 8.
+// Loads x_rot ONCE per K-block and evaluates silu(x_rot @ W_g^T) * (x_rot @ W_u^T) in F32.
+#define BONSAI_Q2_GATE_UP_SILU_KERNEL(name, M_MAX)                                                \
+    extern "C" __global__ void __launch_bounds__(128)                                             \
+        name(const float *__restrict__ x_rot, const b_u8 *__restrict__ blocks_g,                  \
+             const b_u8 *__restrict__ blocks_u, float *__restrict__ y, int M, int N, int K) {     \
+        const int tid = (int)threadIdx.x;                                                         \
+        const int wg = tid >> 5;                                                                  \
+        const int lane = tid & 31;                                                                \
+        const int out_row = (int)blockIdx.x * 4 + wg;                                             \
+        if (out_row >= N || M <= 0 || M > (M_MAX)) return;                                        \
+        const int nb = K >> 7;                                                                    \
+        const size_t row_bytes = (size_t)nb * 34u;                                                \
+        const b_u8 *wg_row = blocks_g + (size_t)out_row * row_bytes;                              \
+        const b_u8 *wu_row = blocks_u + (size_t)out_row * row_bytes;                              \
+        float ag[M_MAX], au[M_MAX];                                                               \
+        for (int m = 0; m < (M_MAX); ++m) {                                                       \
+            ag[m] = 0.0f;                                                                         \
+            au[m] = 0.0f;                                                                         \
+        }                                                                                         \
+        const float *x_base = x_rot + (size_t)lane * 4u;                                          \
+        for (int bi = 0; bi < nb; ++bi) {                                                         \
+            const b_u8 *bg = wg_row + (size_t)bi * 34u;                                           \
+            const b_u8 *bu = wu_row + (size_t)bi * 34u;                                           \
+            const float dg = b_h2f((b_u16)((b_u32)bg[0] | ((b_u32)bg[1] << 8)));                  \
+            const float du = b_h2f((b_u16)((b_u32)bu[0] | ((b_u32)bu[1] << 8)));                  \
+            const b_u32 qg = bg[2 + lane];                                                        \
+            const b_u32 qu = bu[2 + lane];                                                        \
+            const float *xr = x_base + (size_t)bi * 128u;                                         \
+            for (int m = 0; m < M; ++m) {                                                         \
+                const b_f4 v = *reinterpret_cast<const b_f4 *>(xr + (size_t)m * (size_t)K);       \
+                const float sg = b_apply_code(qg & 3u, v.x) + b_apply_code((qg >> 2) & 3u, v.y)   \
+                               + b_apply_code((qg >> 4) & 3u, v.z)                                \
+                               + b_apply_code((qg >> 6) & 3u, v.w);                               \
+                const float su = b_apply_code(qu & 3u, v.x) + b_apply_code((qu >> 2) & 3u, v.y)   \
+                               + b_apply_code((qu >> 4) & 3u, v.z)                                \
+                               + b_apply_code((qu >> 6) & 3u, v.w);                               \
+                ag[m] = fmaf(dg, sg, ag[m]);                                                      \
+                au[m] = fmaf(du, su, au[m]);                                                      \
+            }                                                                                     \
+        }                                                                                         \
+        for (int m = 0; m < M; ++m) {                                                             \
+            const float g = b_warp32_sum(ag[m]);                                                  \
+            const float u = b_warp32_sum(au[m]);                                                  \
+            if (lane == 0) y[(size_t)m * (size_t)N + out_row] = (g / (1.0f + expf(-g))) * u;      \
         }                                                                                         \
     }

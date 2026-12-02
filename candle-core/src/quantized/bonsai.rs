@@ -460,8 +460,110 @@ impl BonsaiQ2Weight {
         (self.n, self.k)
     }
 
+    pub fn blocks(&self) -> &Tensor {
+        &self.blocks
+    }
+
+    pub fn sign(&self) -> &Tensor {
+        &self.sign
+    }
+
     pub fn device(&self) -> &Device {
         self.blocks.device()
+    }
+
+    /// Computes fused dual-projection SwiGLU `y = silu(x @ gate^T) * (x @ up^T)` for matching
+    /// shapes and shared Hadamard sign pattern on `x` (`M <= 8` on CUDA/ROCm uses single FWHT +
+    /// single-pass kernel; otherwise falls back cleanly).
+    pub fn forward_pair_silu(gate: &Self, up: &Self, x: &Tensor) -> Result<Tensor> {
+        if gate.n != up.n || gate.k != up.k {
+            bail!(
+                "BonsaiQ2Weight::forward_pair_silu: shape mismatch ({}, {}) != ({}, {})",
+                gate.n,
+                gate.k,
+                up.n,
+                up.k
+            );
+        }
+        let x_dims = x.dims();
+        let Some(&last) = x_dims.last() else {
+            bail!("BonsaiQ2Weight::forward_pair_silu: rank-0 input");
+        };
+        if last != gate.k {
+            bail!(
+                "BonsaiQ2Weight::forward_pair_silu: input dim {last} != K {}",
+                gate.k
+            );
+        }
+        let mut out_dims = x_dims.to_vec();
+        *out_dims.last_mut().unwrap() = gate.n;
+        let orig_dt = x.dtype();
+        let flat = x.reshape(((), gate.k))?;
+        let m = flat.dim(0)?;
+        if m == 0 {
+            return Tensor::zeros(out_dims, orig_dt, x.device());
+        }
+        if m <= 8 && gate.sign.device().same_device(up.sign.device()) {
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
+            {
+                let signs_equal = (gate.sign.id() == up.sign.id())
+                    || gate
+                        .sign
+                        .to_device(&Device::Cpu)?
+                        .to_vec1::<u8>()?
+                        == up.sign.to_device(&Device::Cpu)?.to_vec1::<u8>()?;
+                if signs_equal {
+                    let x_f32 = if flat.dtype() == DType::F32 && flat.is_contiguous() {
+                        flat
+                    } else {
+                        flat.to_dtype(DType::F32)?.force_contiguous()?
+                    };
+                    #[cfg(feature = "cuda")]
+                    if let Device::Cuda(dev) = gate.blocks.device() {
+                        if let Some(y_f32) = cuda_impl::forward_pair_silu_f32(
+                            dev,
+                            &x_f32,
+                            &gate.blocks,
+                            &up.blocks,
+                            &gate.sign,
+                            m,
+                            gate.n,
+                            gate.k,
+                        )? {
+                            let y = if orig_dt == DType::F32 {
+                                y_f32
+                            } else {
+                                y_f32.to_dtype(orig_dt)?
+                            };
+                            return y.reshape(out_dims);
+                        }
+                    }
+                    #[cfg(feature = "rocm")]
+                    if let Device::Rocm(dev) = gate.blocks.device() {
+                        if let Some(y_f32) = rocm_impl::forward_pair_silu_f32(
+                            dev,
+                            &x_f32,
+                            &gate.blocks,
+                            &up.blocks,
+                            &gate.sign,
+                            m,
+                            gate.n,
+                            gate.k,
+                        )? {
+                            let y = if orig_dt == DType::F32 {
+                                y_f32
+                            } else {
+                                y_f32.to_dtype(orig_dt)?
+                            };
+                            return y.reshape(out_dims);
+                        }
+                    }
+                }
+            }
+        }
+        let g = gate.forward(x)?;
+        let u = up.forward(x)?;
+        crate::decoder_ops::silu_mul(&g, &u)
     }
 
     pub fn storage_size_in_bytes(&self) -> usize {
@@ -695,25 +797,89 @@ mod cuda_impl {
             "bonsai_fwht128_signed_f32",
             "BONSAI_FWHT128_KERNEL(bonsai_fwht128_signed_f32)",
         )?;
-        let f_mm = get_func(
-            dev,
-            12,
-            "bonsai_q2_0_g128_matmul_f32",
-            "BONSAI_Q2_MATMUL_KERNEL(bonsai_q2_0_g128_matmul_f32)",
-        )?;
-
         let stream = dev.cuda_stream();
         let x_view = x_slice.slice(xl.start_offset()..xl.start_offset() + m * k);
-        let mut x_rot = unsafe { dev.alloc::<f32>(m * k)? };
-        let mut y = unsafe { dev.alloc::<f32>(m * n)? };
+        let (x_ptr, _gx) = x_view.device_ptr(&stream);
+        let (b_ptr, _gb) = b_slice.device_ptr(&stream);
+        let (s_ptr, _gs) = s_slice.device_ptr(&stream);
         let (m_i, n_i, k_i) = (m as i32, n as i32, k as i32);
+        let lc_fwht = LaunchConfig {
+            grid_dim: ((k / 128) as u32, m as u32, 1),
+            block_dim: (64, 1, 1),
+            shared_mem_bytes: 0,
+        };
 
+        // Fast Tier-1 (M <= 8) and Tier-2 (8 < M <= 64): reuse `bonsai_x_rot` workspace and
+        // execute on-chip F32 matmul/tile16 without allocating x_rot, y dead buffers, or BF16 tiles.
+        if m <= w8a16::TILE16_MAX_ROWS {
+            let mut y = unsafe { dev.alloc::<f32>(m * n)? };
+            {
+                let (y_ptr, _gy) = y.device_ptr_mut(&stream);
+                let mut ws = dev.workspaces();
+                let x_rot_ptr = ws.ensure(dev, "bonsai_x_rot", m * k * 4)?;
+                {
+                    let mut b = stream.launch_builder(&f_fwht);
+                    b.arg(&x_ptr)
+                        .arg(&s_ptr)
+                        .arg(&x_rot_ptr)
+                        .arg(&m_i)
+                        .arg(&k_i);
+                    unsafe { b.launch(lc_fwht) }.w()?;
+                }
+                if m <= 8 {
+                    let f_mm = get_func(
+                        dev,
+                        12,
+                        "bonsai_q2_0_g128_matmul_f32",
+                        "BONSAI_Q2_MATMUL_KERNEL(bonsai_q2_0_g128_matmul_f32)",
+                    )?;
+                    let lc_mm = LaunchConfig {
+                        grid_dim: (n.div_ceil(4) as u32, m.div_ceil(4) as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut b = stream.launch_builder(&f_mm);
+                    b.arg(&x_rot_ptr)
+                        .arg(&b_ptr)
+                        .arg(&y_ptr)
+                        .arg(&m_i)
+                        .arg(&n_i)
+                        .arg(&k_i);
+                    unsafe { b.launch(lc_mm) }.w()?;
+                } else {
+                    let f_t16 = get_func(
+                        dev,
+                        16,
+                        "bonsai_q2_0_g128_tile16_f32",
+                        "BONSAI_Q2_TILE16_KERNEL(bonsai_q2_0_g128_tile16_f32)",
+                    )?;
+                    let lc_t16 = LaunchConfig {
+                        grid_dim: (n.div_ceil(4) as u32, m.div_ceil(16) as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut b = stream.launch_builder(&f_t16);
+                    b.arg(&x_rot_ptr)
+                        .arg(&b_ptr)
+                        .arg(&y_ptr)
+                        .arg(&m_i)
+                        .arg(&n_i)
+                        .arg(&k_i);
+                    unsafe { b.launch(lc_t16) }.w()?;
+                }
+            }
+            let st = CudaStorage::wrap_cuda_slice(y, dev.clone());
+            return Ok(Some(crate::tensor::from_storage(
+                crate::Storage::Cuda(st),
+                (m, n),
+                crate::op::BackpropOp::none(),
+                false,
+            )));
+        }
+
+        // Prefill (M > 64): compute FWHT(x), then Tensor Core tiled GEMM using `"w8a16_dq_tile"`.
+        let mut x_rot = unsafe { dev.alloc::<f32>(m * k)? };
         {
-            let lc_fwht = LaunchConfig {
-                grid_dim: ((k / 128) as u32, m as u32, 1),
-                block_dim: (64, 1, 1),
-                shared_mem_bytes: 0,
-            };
             let mut b = stream.launch_builder(&f_fwht);
             b.arg(&x_view)
                 .arg(s_slice)
@@ -723,12 +889,8 @@ mod cuda_impl {
             unsafe { b.launch(lc_fwht) }.w()?;
         }
 
-        let tc_dt = if m > 8 {
-            w8a16::tensor_core_gemm_dtype(dev)
-        } else {
-            crate::DType::F32
-        };
-        if m > 8 && tc_dt != crate::DType::F32 {
+        let tc_dt = w8a16::tensor_core_gemm_dtype(dev);
+        if tc_dt != crate::DType::F32 {
             let x_rot_st = CudaStorage::wrap_cuda_slice(x_rot, dev.clone());
             let x_rot_t = crate::tensor::from_storage(
                 crate::Storage::Cuda(x_rot_st),
@@ -743,7 +905,7 @@ mod cuda_impl {
                 bail!("Bonsai CUDA: converted tensor not on CUDA");
             };
             let tile_rows = (w8a16::dequant_tile_bytes() / (k * 2).max(1)).clamp(1, n);
-            let out_st = w8a16::gemm_tiles_f32_out(
+            let out_st = w8a16::gemm_tiles_f32_out_ws(
                 dev,
                 xtc_cs,
                 xtc_l.start_offset(),
@@ -751,7 +913,9 @@ mod cuda_impl {
                 n,
                 k,
                 tile_rows,
-                |row0, nrows| dequant_rows_16(dev, b_slice, k, row0, nrows, tc_dt),
+                |row0, nrows, dst_ptr| {
+                    dequant_rows_16_into_ptr(dev, b_slice, k, row0, nrows, tc_dt, dst_ptr)
+                },
             )?;
             let _ = x_view.device_ptr(&stream);
             return Ok(Some(crate::tensor::from_storage(
@@ -762,21 +926,26 @@ mod cuda_impl {
             )));
         }
 
-        {
-            let lc_mm = LaunchConfig {
-                grid_dim: (n.div_ceil(4) as u32, m.div_ceil(4) as u32, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut b = stream.launch_builder(&f_mm);
-            b.arg(&x_rot)
-                .arg(b_slice)
-                .arg(&mut y)
-                .arg(&m_i)
-                .arg(&n_i)
-                .arg(&k_i);
-            unsafe { b.launch(lc_mm) }.w()?;
-        }
+        let f_mm = get_func(
+            dev,
+            12,
+            "bonsai_q2_0_g128_matmul_f32",
+            "BONSAI_Q2_MATMUL_KERNEL(bonsai_q2_0_g128_matmul_f32)",
+        )?;
+        let mut y = unsafe { dev.alloc::<f32>(m * n)? };
+        let lc_mm = LaunchConfig {
+            grid_dim: (n.div_ceil(4) as u32, m.div_ceil(4) as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = stream.launch_builder(&f_mm);
+        b.arg(&x_rot)
+            .arg(b_slice)
+            .arg(&mut y)
+            .arg(&m_i)
+            .arg(&n_i)
+            .arg(&k_i);
+        unsafe { b.launch(lc_mm) }.w()?;
 
         let _ = (
             x_view.device_ptr(&stream),
@@ -791,14 +960,121 @@ mod cuda_impl {
         )))
     }
 
-    fn dequant_rows_16(
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_pair_silu_f32(
+        dev: &CudaDevice,
+        x_f32: &Tensor,
+        blocks_g: &Tensor,
+        blocks_u: &Tensor,
+        sign: &Tensor,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Option<Tensor>> {
+        if m == 0 || m > 8 {
+            return Ok(None);
+        }
+        let (xs, xl) = x_f32.storage_and_layout();
+        let (bgs, _) = blocks_g.storage_and_layout();
+        let (bus, _) = blocks_u.storage_and_layout();
+        let (ss, _) = sign.storage_and_layout();
+        let (
+            crate::Storage::Cuda(xc),
+            crate::Storage::Cuda(bgc),
+            crate::Storage::Cuda(buc),
+            crate::Storage::Cuda(sc),
+        ) = (&*xs, &*bgs, &*bus, &*ss)
+        else {
+            bail!("Bonsai CUDA: tensors are not on CUDA device");
+        };
+        let x_slice = xc.as_cuda_slice::<f32>()?;
+        let bg_slice = bgc.as_cuda_slice::<u8>()?;
+        let bu_slice = buc.as_cuda_slice::<u8>()?;
+        let s_slice = sc.as_cuda_slice::<u8>()?;
+        let f_fwht = get_func(
+            dev,
+            11,
+            "bonsai_fwht128_signed_f32",
+            "BONSAI_FWHT128_KERNEL(bonsai_fwht128_signed_f32)",
+        )?;
+        let (tag, name, inst) = if m == 1 {
+            (
+                17u64,
+                "bonsai_q2_0_g128_gus1_f32",
+                "BONSAI_Q2_GATE_UP_SILU_KERNEL(bonsai_q2_0_g128_gus1_f32, 1)",
+            )
+        } else {
+            (
+                18u64,
+                "bonsai_q2_0_g128_gus8_f32",
+                "BONSAI_Q2_GATE_UP_SILU_KERNEL(bonsai_q2_0_g128_gus8_f32, 8)",
+            )
+        };
+        let f_gus = get_func(dev, tag, name, inst)?;
+        let stream = dev.cuda_stream();
+        let x_view = x_slice.slice(xl.start_offset()..xl.start_offset() + m * k);
+        let (x_ptr, _gx) = x_view.device_ptr(&stream);
+        let (bg_ptr, _gbg) = bg_slice.device_ptr(&stream);
+        let (bu_ptr, _gbu) = bu_slice.device_ptr(&stream);
+        let (s_ptr, _gs) = s_slice.device_ptr(&stream);
+        let (m_i, n_i, k_i) = (m as i32, n as i32, k as i32);
+        let mut y = unsafe { dev.alloc::<f32>(m * n)? };
+        {
+            let (y_ptr, _gy) = y.device_ptr_mut(&stream);
+            let mut ws = dev.workspaces();
+            let x_rot_ptr = ws.ensure(dev, "bonsai_x_rot", m * k * 4)?;
+            let lc_fwht = LaunchConfig {
+                grid_dim: ((k / 128) as u32, m as u32, 1),
+                block_dim: (64, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            {
+                let mut b = stream.launch_builder(&f_fwht);
+                b.arg(&x_ptr)
+                    .arg(&s_ptr)
+                    .arg(&x_rot_ptr)
+                    .arg(&m_i)
+                    .arg(&k_i);
+                unsafe { b.launch(lc_fwht) }.w()?;
+            }
+            let lc_gus = LaunchConfig {
+                grid_dim: (n.div_ceil(4) as u32, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            {
+                let mut b = stream.launch_builder(&f_gus);
+                b.arg(&x_rot_ptr)
+                    .arg(&bg_ptr)
+                    .arg(&bu_ptr)
+                    .arg(&y_ptr)
+                    .arg(&m_i)
+                    .arg(&n_i)
+                    .arg(&k_i);
+                unsafe { b.launch(lc_gus) }.w()?;
+            }
+        }
+        let st = CudaStorage::wrap_cuda_slice(y, dev.clone());
+        Ok(Some(crate::tensor::from_storage(
+            crate::Storage::Cuda(st),
+            (m, n),
+            crate::op::BackpropOp::none(),
+            false,
+        )))
+    }
+
+    fn dequant_rows_16_into_ptr(
         dev: &CudaDevice,
         b_slice: &cudarc::driver::CudaSlice<u8>,
         k: usize,
         row0: usize,
         nrows: usize,
         out_dt: crate::DType,
-    ) -> Result<CudaStorage> {
+        out_ptr: u64,
+    ) -> Result<()> {
+        if nrows == 0 || k == 0 {
+            return Ok(());
+        }
         let (tag, name, inst) = match out_dt {
             crate::DType::BF16 => (
                 14u64,
@@ -816,40 +1092,20 @@ mod cuda_impl {
         let stream = dev.cuda_stream();
         let total = nrows * (k / 128);
         let (row0_i, nrows_i, k_i) = (row0 as i32, nrows as i32, k as i32);
+        // 256 threads = 8 warps of 32 lanes, 1 warp per 128-element block.
         let lc = LaunchConfig {
-            grid_dim: (total.div_ceil(256).clamp(1, 65535) as u32, 1, 1),
+            grid_dim: (total.div_ceil(8).clamp(1, 65535) as u32, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        match out_dt {
-            crate::DType::BF16 => {
-                let mut out = unsafe { dev.alloc::<half::bf16>((nrows * k).max(1))? };
-                if nrows > 0 && k > 0 {
-                    let mut b = stream.launch_builder(&f_dq);
-                    b.arg(b_slice)
-                        .arg(&mut out)
-                        .arg(&row0_i)
-                        .arg(&nrows_i)
-                        .arg(&k_i);
-                    unsafe { b.launch(lc) }.w()?;
-                }
-                Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
-            }
-            crate::DType::F16 => {
-                let mut out = unsafe { dev.alloc::<half::f16>((nrows * k).max(1))? };
-                if nrows > 0 && k > 0 {
-                    let mut b = stream.launch_builder(&f_dq);
-                    b.arg(b_slice)
-                        .arg(&mut out)
-                        .arg(&row0_i)
-                        .arg(&nrows_i)
-                        .arg(&k_i);
-                    unsafe { b.launch(lc) }.w()?;
-                }
-                Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
-            }
-            _ => unreachable!(),
-        }
+        let mut b = stream.launch_builder(&f_dq);
+        b.arg(b_slice)
+            .arg(&out_ptr)
+            .arg(&row0_i)
+            .arg(&nrows_i)
+            .arg(&k_i);
+        unsafe { b.launch(lc) }.w()?;
+        Ok(())
     }
 
     pub fn dequant_rotated(
@@ -873,8 +1129,9 @@ mod cuda_impl {
         let mut out = unsafe { dev.alloc::<f32>(n * k)? };
         let (n_i, k_i) = (n as i32, k as i32);
         let total = n * (k / 128);
+        // 256 threads = 8 warps of 32 lanes, 1 warp per 128-element block.
         let lc = LaunchConfig {
-            grid_dim: (total.div_ceil(256).clamp(1, 65535) as u32, 1, 1),
+            grid_dim: (total.div_ceil(8).clamp(1, 65535) as u32, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -946,6 +1203,33 @@ mod rocm_impl {
             &mut args_fwht,
         )?;
 
+        if m > 8 && m <= 64 {
+            if let Ok(f_t16) = dev.get_func(Module::Bonsai, "bonsai_q2_0_g128_tile16_f32") {
+                let mut args_t16 = LaunchArgs::new();
+                args_t16
+                    .ptr(x_rot.as_mut_ptr())
+                    .ptr(bp)
+                    .ptr(y.as_mut_ptr())
+                    .u32(m as u32)
+                    .u32(n as u32)
+                    .u32(k as u32);
+                dev.launch(
+                    f_t16,
+                    (n.div_ceil(4) as u32, m.div_ceil(16) as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    &mut args_t16,
+                )?;
+                let out_st = RocmStorage::new(y, DType::F32, dev.clone());
+                return Ok(Some(crate::tensor::from_storage(
+                    crate::Storage::Rocm(out_st),
+                    (m, n),
+                    crate::op::BackpropOp::none(),
+                    false,
+                )));
+            }
+        }
+
         let mut args_mm = LaunchArgs::new();
         args_mm
             .ptr(x_rot.as_mut_ptr())
@@ -962,6 +1246,86 @@ mod rocm_impl {
             &mut args_mm,
         )?;
 
+        let out_st = RocmStorage::new(y, DType::F32, dev.clone());
+        Ok(Some(crate::tensor::from_storage(
+            crate::Storage::Rocm(out_st),
+            (m, n),
+            crate::op::BackpropOp::none(),
+            false,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_pair_silu_f32(
+        dev: &RocmDevice,
+        x_f32: &Tensor,
+        blocks_g: &Tensor,
+        blocks_u: &Tensor,
+        sign: &Tensor,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Option<Tensor>> {
+        if m == 0 || m > 8 {
+            return Ok(None);
+        }
+        let Ok(f_fwht) = dev.get_func(Module::Bonsai, "bonsai_fwht128_signed_f32") else {
+            return Ok(None);
+        };
+        let fname = if m == 1 {
+            "bonsai_q2_0_g128_gus1_f32"
+        } else {
+            "bonsai_q2_0_g128_gus8_f32"
+        };
+        let Ok(f_gus) = dev.get_func(Module::Bonsai, fname) else {
+            return Ok(None);
+        };
+        let (xs, xl) = x_f32.storage_and_layout();
+        let (bgs, _) = blocks_g.storage_and_layout();
+        let (bus, _) = blocks_u.storage_and_layout();
+        let (ss, _) = sign.storage_and_layout();
+        let (
+            crate::Storage::Rocm(rx),
+            crate::Storage::Rocm(rbg),
+            crate::Storage::Rocm(rbu),
+            crate::Storage::Rocm(rs),
+        ) = (&*xs, &*bgs, &*bus, &*ss)
+        else {
+            return Ok(None);
+        };
+        let x_rot = dev.alloc((m * k).max(1) * 4)?;
+        let y = dev.alloc((m * n).max(1) * 4)?;
+        let xp = unsafe { rx.device_ptr().add(xl.start_offset() * 4) };
+        let mut args_fwht = LaunchArgs::new();
+        args_fwht
+            .ptr(xp)
+            .ptr(rs.device_ptr())
+            .ptr(x_rot.as_mut_ptr())
+            .u32(m as u32)
+            .u32(k as u32);
+        dev.launch(
+            f_fwht,
+            ((k / 128) as u32, m as u32, 1),
+            (64, 1, 1),
+            0,
+            &mut args_fwht,
+        )?;
+        let mut args_gus = LaunchArgs::new();
+        args_gus
+            .ptr(x_rot.as_mut_ptr())
+            .ptr(rbg.device_ptr())
+            .ptr(rbu.device_ptr())
+            .ptr(y.as_mut_ptr())
+            .u32(m as u32)
+            .u32(n as u32)
+            .u32(k as u32);
+        dev.launch(
+            f_gus,
+            (n.div_ceil(4) as u32, 1, 1),
+            (128, 1, 1),
+            0,
+            &mut args_gus,
+        )?;
         let out_st = RocmStorage::new(y, DType::F32, dev.clone());
         Ok(Some(crate::tensor::from_storage(
             crate::Storage::Rocm(out_st),
@@ -990,7 +1354,7 @@ mod rocm_impl {
             .ptr(out.as_mut_ptr())
             .u32(n as u32)
             .u32(k as u32);
-        let grid = (n * (k / 128)).div_ceil(256).clamp(1, 65535) as u32;
+        let grid = (n * (k / 128)).div_ceil(8).clamp(1, 65535) as u32;
         dev.launch(f_dq, (grid, 1, 1), (256, 1, 1), 0, &mut args)?;
         let out_st = RocmStorage::new(out, DType::F32, dev.clone());
         Ok(Some(crate::tensor::from_storage(
@@ -1073,25 +1437,36 @@ mod tests {
         let Ok(dev) = Device::new_cuda(0) else {
             return Ok(());
         };
-        let (m, n, k) = (64usize, 130usize, 512usize);
+        let (m, n, k) = (96usize, 130usize, 512usize);
         let x = det(m * k, 11);
         let w = det(n * k, 22);
+        let u = det(n * k, 33);
         let sign_bits: Vec<u8> = (0..k / 8).map(|i| ((i * 53 + 7) & 0xFF) as u8).collect();
         let mut w_rot = vec![0.0f32; n * k];
+        let mut u_rot = vec![0.0f32; n * k];
         fwht_128_signed_cpu(&w, &sign_bits, n, k, &mut w_rot);
+        fwht_128_signed_cpu(&u, &sign_bits, n, k, &mut u_rot);
         let row_bytes = (k / BONSAI_BLOCK_ELEMS) * BONSAI_BLOCK_BYTES;
         let mut blocks = vec![0u8; n * row_bytes];
+        let mut blocks_u = vec![0u8; n * row_bytes];
         for r in 0..n {
             encode_q2_0_g128_row_exact(
                 &w_rot[r * k..(r + 1) * k],
                 k,
                 &mut blocks[r * row_bytes..(r + 1) * row_bytes],
             );
+            encode_q2_0_g128_row_exact(
+                &u_rot[r * k..(r + 1) * k],
+                k,
+                &mut blocks_u[r * row_bytes..(r + 1) * row_bytes],
+            );
         }
         let bw_cpu = BonsaiQ2Weight::from_raw(&blocks, &sign_bits, n, k, &Device::Cpu)?;
+        let bu_cpu = BonsaiQ2Weight::from_raw(&blocks_u, &sign_bits, n, k, &Device::Cpu)?;
         let bw_gpu = BonsaiQ2Weight::from_raw(&blocks, &sign_bits, n, k, &dev)?;
+        let bu_gpu = BonsaiQ2Weight::from_raw(&blocks_u, &sign_bits, n, k, &dev)?;
 
-        for rows in [1usize, 5usize, 17usize, 64usize] {
+        for rows in [1usize, 5usize, 17usize, 64usize, 96usize] {
             let x_slice = &x[..rows * k];
             let xc = Tensor::from_vec(x_slice.to_vec(), (rows, k), &Device::Cpu)?;
             let xg = xc.to_device(&dev)?;
@@ -1102,8 +1477,20 @@ mod tests {
                 .flatten_all()?
                 .to_vec1::<f32>()?;
             let err = rel_err(&yg, &yc);
-            let tol = if rows > 8 { 1e-2 } else { 1e-4 };
+            let tol = if rows > 64 { 1e-2 } else { 1e-4 };
             assert!(err < tol, "CUDA Bonsai M={rows} rel_err={err} >= {tol}");
+
+            if rows <= 8 {
+                let gc = crate::decoder_ops::silu_mul(&bw_cpu.forward(&xc)?, &bu_cpu.forward(&xc)?)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let gg = BonsaiQ2Weight::forward_pair_silu(&bw_gpu, &bu_gpu, &xg)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let gerr = rel_err(&gg, &gc);
+                assert!(gerr < 1e-4, "CUDA Bonsai GUS M={rows} rel_err={gerr}");
+            }
         }
         let dqc = bw_cpu.dequantize_rotated()?.flatten_all()?.to_vec1::<f32>()?;
         let dqg = bw_gpu

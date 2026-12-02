@@ -19,8 +19,8 @@ pub use bonsai::{
     BonsaiQ2Weight, BONSAI_BLOCK_BYTES, BONSAI_BLOCK_ELEMS, BONSAI_INV_SQRT_128,
 };
 pub use nvfp::{
-    decode_nvfp8_rows, encode_nvfp4_rows, encode_nvfp8_rows, NvfpEncodedParts, NvfpFormat,
-    NvfpPlanarLayout, NvfpWeight,
+    decode_nvfp8_rows, encode_nvfp4_rows, encode_nvfp4_rows_gptq, encode_nvfp8_rows,
+    encode_nvfp8_rows_gptq, NvfpEncodedParts, NvfpFormat, NvfpPlanarLayout, NvfpWeight,
 };
 #[cfg(feature = "metal")]
 pub mod metal;
