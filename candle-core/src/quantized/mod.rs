@@ -8,12 +8,20 @@ use std::{borrow::Cow, sync::OnceLock};
 pub mod avx;
 mod dummy_cuda;
 mod dummy_metal;
+pub mod bonsai;
 pub mod ggml_file;
 pub mod gguf_file;
 pub mod imatrix_file;
+pub mod importance;
 pub mod k_quants;
 pub mod nvfp;
-pub use nvfp::{NvfpFormat, NvfpPlanarLayout, NvfpWeight};
+pub use bonsai::{
+    BonsaiQ2Weight, BONSAI_BLOCK_BYTES, BONSAI_BLOCK_ELEMS, BONSAI_INV_SQRT_128,
+};
+pub use nvfp::{
+    decode_nvfp8_rows, encode_nvfp4_rows, encode_nvfp8_rows, NvfpEncodedParts, NvfpFormat,
+    NvfpPlanarLayout, NvfpWeight,
+};
 #[cfg(feature = "metal")]
 pub mod metal;
 #[cfg(not(target_arch = "wasm32"))]

@@ -7,11 +7,294 @@
 //!   `from_safetensors_tensors`);
 //! * `kernels/w8a16_impl.h` (`w8a16_nvfp4_{mv,dq}`, `w8a16_nvfp8_{mv,dq}`) on ROCm (hipcc) and
 //!   CUDA (NVRTC), plus 32 MiB tiled prefill dequantization + GEMM on ROCm;
-//! * CPU scalar dequantization & matmul (bit-exact with `accel::formats` OCP E4M3FN & E2M1).
-//!   Vulkan currently falls back to host dequantization (emitting a one-time warning).
+//! * CPU scalar dequantization & matmul (bit-exact with `accel::formats` OCP E4M3FN & E2M1),
+//!   plus native Vulkan compute shaders (`vulkan_backend::nvfp`).
 
 use crate::accel::formats::{e4m3_to_f32, f32_to_e4m3, f32_to_fp4, fp4_to_f32};
 use crate::{bail, DType, Device, Result, Tensor};
+use rayon::prelude::*;
+
+/// Raw safetensors-compatible encoded components for a 2D NVFP4 / NVFP8 weight `[rows, cols]`.
+#[derive(Debug, Clone)]
+pub struct NvfpEncodedParts {
+    pub format: NvfpFormat,
+    pub rows: usize,
+    pub cols: usize,
+    pub qdata: Vec<u8>,
+    pub bscale: Option<Vec<u8>>,
+    pub rscale: Vec<f32>,
+}
+
+impl NvfpEncodedParts {
+    /// Packs the encoded components into a 256-byte-aligned [`NvfpWeight`] on `device`.
+    pub fn to_weight(&self, device: &Device) -> Result<NvfpWeight> {
+        NvfpWeight::from_safetensors_parts(
+            &self.qdata,
+            self.bscale.as_deref(),
+            &self.rscale,
+            self.rows,
+            self.cols,
+            self.format,
+            device,
+        )
+    }
+}
+
+/// Computes `w[j] = (rms(x) + |x[j]|) * colw[j]` (falling back to unweighted `rms + |x|` if `colw` sums to zero).
+pub fn compute_importance(x: &[f32], colw: Option<&[f32]>, w: &mut [f32]) {
+    debug_assert_eq!(x.len(), w.len());
+    if x.is_empty() {
+        return;
+    }
+    let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    for (wi, &xi) in w.iter_mut().zip(x) {
+        *wi = rms + xi.abs();
+    }
+    if let Some(c) = colw {
+        debug_assert_eq!(c.len(), x.len());
+        let total: f32 = w.iter().zip(c).map(|(a, b)| a * b).sum();
+        if total > 0.0 && total.is_finite() {
+            w.iter_mut().zip(c).for_each(|(a, &b)| *a *= b);
+        }
+    }
+}
+
+/// Encodes row-major `xs [rows, cols]` into OCP E4M3FN + per-row `f32` scale (`NVFP8`)
+/// using importance-weighted (`rms + |x|`, optionally scaled by `importance`) least-squares scale search.
+///
+/// Accepts any `cols > 0` (no multiple-of-8 requirement, so small low-rank rescue matrices such as `r = 12` can be compressed).
+pub fn encode_nvfp8_rows(
+    xs: &[f32],
+    cols: usize,
+    importance: Option<&[f32]>,
+) -> Result<NvfpEncodedParts> {
+    if cols == 0 || !xs.len().is_multiple_of(cols) {
+        bail!("encode_nvfp8_rows: {} elements do not divide by cols={cols}", xs.len());
+    }
+    if let Some(imp) = importance {
+        if imp.len() != cols {
+            bail!("encode_nvfp8_rows: importance len {} != cols {cols}", imp.len());
+        }
+        if imp.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            bail!("encode_nvfp8_rows: importance contains negative or non-finite values");
+        }
+    }
+    let rows = xs.len() / cols;
+    const MULTS: [f32; 9] = [0.75, 0.80, 0.85, 0.90, 0.94, 0.97, 1.00, 1.03, 1.06];
+
+    let row_results: Vec<(f32, Vec<u8>)> = xs
+        .par_chunks_exact(cols)
+        .map(|row| {
+            let am = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            if !(am > 0.0) {
+                return (1.0f32, vec![0u8; cols]);
+            }
+            let mut w = vec![0.0f32; cols];
+            compute_importance(row, importance, &mut w);
+            let s0 = am / 448.0;
+            let mut best_err = f32::INFINITY;
+            let mut best_s = s0;
+            let mut best_q = vec![0u8; cols];
+            let mut cand_q = vec![0u8; cols];
+
+            for &m in &MULTS {
+                let s_init = (s0 * m).max(1e-30);
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for j in 0..cols {
+                    let c = f32_to_e4m3(row[j] / s_init);
+                    cand_q[j] = c;
+                    let qf = e4m3_to_f32(c) as f64;
+                    let wj = w[j] as f64;
+                    num += wj * (row[j] as f64) * qf;
+                    den += wj * qf * qf;
+                }
+                let s_opt = if den > 0.0 {
+                    ((num / den) as f32).max(1e-30)
+                } else {
+                    s_init
+                };
+                if !s_opt.is_finite() || s_opt <= 0.0 {
+                    continue;
+                }
+                let mut err = 0.0f64;
+                for j in 0..cols {
+                    let c = f32_to_e4m3(row[j] / s_opt);
+                    cand_q[j] = c;
+                    let d = (row[j] - s_opt * e4m3_to_f32(c)) as f64;
+                    err += (w[j] as f64) * d * d;
+                }
+                if (err as f32) < best_err {
+                    best_err = err as f32;
+                    best_s = s_opt;
+                    best_q.copy_from_slice(&cand_q);
+                }
+            }
+            (best_s, best_q)
+        })
+        .collect();
+
+    let mut qdata = Vec::with_capacity(rows * cols);
+    let mut rscale = Vec::with_capacity(rows);
+    for (s, rq) in row_results {
+        rscale.push(s);
+        qdata.extend_from_slice(&rq);
+    }
+    Ok(NvfpEncodedParts {
+        format: NvfpFormat::Nvfp8,
+        rows,
+        cols,
+        qdata,
+        bscale: None,
+        rscale,
+    })
+}
+
+/// Decodes raw planar NVFP8 (`qdata` `[rows, cols]`, `rscale` `[rows]`) into row-major `f32 [rows, cols]`.
+pub fn decode_nvfp8_rows(
+    qdata: &[u8],
+    rscale: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>> {
+    if qdata.len() != rows * cols || rscale.len() != rows {
+        bail!(
+            "decode_nvfp8_rows: shape mismatch qdata={} (expected {}), rscale={} (expected {})",
+            qdata.len(),
+            rows * cols,
+            rscale.len(),
+            rows
+        );
+    }
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let s = rscale[r];
+        let src = &qdata[r * cols..(r + 1) * cols];
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        for j in 0..cols {
+            dst[j] = e4m3_to_f32(src[j]) * s;
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes row-major `xs [rows, cols]` into NVFP4 (E2M1 packed 2/byte LSB-first + 16-elem OCP E4M3FN block scales + per-row `f32` global scale)
+/// using importance-weighted (`rms + |x|`, optionally scaled by `importance`) least-squares scale search per 16-element block.
+pub fn encode_nvfp4_rows(
+    xs: &[f32],
+    cols: usize,
+    importance: Option<&[f32]>,
+) -> Result<NvfpEncodedParts> {
+    if cols == 0 || !cols.is_multiple_of(16) || !xs.len().is_multiple_of(cols) {
+        bail!(
+            "encode_nvfp4_rows: elements ({}) / cols ({cols}) must be positive and divisible by 16",
+            xs.len()
+        );
+    }
+    if let Some(imp) = importance {
+        if imp.len() != cols {
+            bail!("encode_nvfp4_rows: importance len {} != cols {cols}", imp.len());
+        }
+        if imp.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            bail!("encode_nvfp4_rows: importance contains negative or non-finite values");
+        }
+    }
+    let rows = xs.len() / cols;
+    let nblk = cols / 16;
+    const BMULTS: [f32; 9] = [0.65, 0.72, 0.78, 0.84, 0.90, 0.95, 1.00, 1.05, 1.10];
+
+    let row_results: Vec<(f32, Vec<u8>, Vec<u8>)> = xs
+        .par_chunks_exact(cols)
+        .map(|row| {
+            let am = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            // Use 2400.0 (vs max representable 6 * 448 = 2688.0) so candidate block multipliers up to 1.10 stay within E4M3FN range.
+            let g = if am > 0.0 { am / 2400.0 } else { 1.0 };
+            let mut r_bscale = Vec::with_capacity(nblk);
+            let mut r_qdata = Vec::with_capacity(cols / 2);
+            let mut w = [0.0f32; 16];
+
+            for b in 0..nblk {
+                let sub = &row[b * 16..(b + 1) * 16];
+                let bm = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                if !(bm > 0.0) || !(g > 0.0) {
+                    r_bscale.push(0u8);
+                    r_qdata.extend_from_slice(&[0u8; 8]);
+                    continue;
+                }
+                let colw = importance.map(|imp| &imp[b * 16..(b + 1) * 16]);
+                compute_importance(sub, colw, &mut w);
+
+                let sb0 = bm / 6.0 / g;
+                let mut best_err = f32::INFINITY;
+                let mut best_sb = f32_to_e4m3(sb0);
+                let mut best_codes = [0u32; 16];
+
+                for &m in &BMULTS {
+                    let sb_init = f32_to_e4m3((sb0 * m).min(448.0));
+                    let eff_init = e4m3_to_f32(sb_init) * g;
+                    if !(eff_init > 0.0) {
+                        continue;
+                    }
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for i in 0..16 {
+                        let c = f32_to_fp4(sub[i] / eff_init);
+                        let qf = fp4_to_f32(c) as f64;
+                        let wi = w[i] as f64;
+                        num += wi * (sub[i] as f64) * qf;
+                        den += wi * qf * qf;
+                    }
+                    let eff_opt = if den > 0.0 { ((num / den) as f32).max(0.0) } else { eff_init };
+                    let sb_ref = f32_to_e4m3((eff_opt / g).min(448.0));
+
+                    for sb_cand in [sb_init, sb_ref] {
+                        let eff = e4m3_to_f32(sb_cand) * g;
+                        if !(eff > 0.0) {
+                            continue;
+                        }
+                        let mut codes = [0u32; 16];
+                        let mut err = 0.0f64;
+                        for i in 0..16 {
+                            let c = f32_to_fp4(sub[i] / eff);
+                            codes[i] = c;
+                            let d = (sub[i] - eff * fp4_to_f32(c)) as f64;
+                            err += (w[i] as f64) * d * d;
+                        }
+                        if (err as f32) < best_err {
+                            best_err = err as f32;
+                            best_sb = sb_cand;
+                            best_codes = codes;
+                        }
+                    }
+                }
+                r_bscale.push(best_sb);
+                for pair in 0..8 {
+                    let c0 = best_codes[pair * 2];
+                    let c1 = best_codes[pair * 2 + 1];
+                    r_qdata.push(((c0 & 0x0f) | ((c1 & 0x0f) << 4)) as u8);
+                }
+            }
+            (g, r_bscale, r_qdata)
+        })
+        .collect();
+
+    let mut qdata = Vec::with_capacity(rows * (cols / 2));
+    let mut bscale = Vec::with_capacity(rows * nblk);
+    let mut rscale = Vec::with_capacity(rows);
+    for (g, bs, rq) in row_results {
+        rscale.push(g);
+        bscale.extend_from_slice(&bs);
+        qdata.extend_from_slice(&rq);
+    }
+    Ok(NvfpEncodedParts {
+        format: NvfpFormat::Nvfp4,
+        rows,
+        cols,
+        qdata,
+        bscale: Some(bscale),
+        rscale,
+    })
+}
 
 /// Supported planar FP4 / FP8 linear weight formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -245,6 +528,37 @@ impl NvfpWeight {
     /// Quantizes a 2D weight tensor `[rows, cols]` into planar NVFP4 or NVFP8 on `tensor.device()`.
     pub fn quantize(tensor: &Tensor, format: NvfpFormat) -> Result<Self> {
         Self::quantize_onto(tensor, format, tensor.device())
+    }
+
+    /// Quantizes a 2D weight tensor `[rows, cols]` into planar NVFP4 or NVFP8 on `target_device`
+    /// using importance-weighted (`rms + |x|` × optional `importance` column weights) least-squares scale search.
+    pub fn quantize_with_importance(
+        tensor: &Tensor,
+        format: NvfpFormat,
+        importance: Option<&[f32]>,
+    ) -> Result<Self> {
+        Self::quantize_with_importance_onto(tensor, format, importance, tensor.device())
+    }
+
+    /// Quantizes a 2D weight tensor `[rows, cols]` into planar NVFP4 or NVFP8 on `target_device`
+    /// using importance-weighted (`rms + |x|` × optional `importance` column weights) least-squares scale search.
+    pub fn quantize_with_importance_onto(
+        tensor: &Tensor,
+        format: NvfpFormat,
+        importance: Option<&[f32]>,
+        target_device: &Device,
+    ) -> Result<Self> {
+        let (_rows, cols) = tensor.dims2()?;
+        let vals = tensor
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let parts = match format {
+            NvfpFormat::Nvfp4 => encode_nvfp4_rows(&vals, cols, importance)?,
+            NvfpFormat::Nvfp8 => encode_nvfp8_rows(&vals, cols, importance)?,
+        };
+        parts.to_weight(target_device)
     }
 
     /// Quantizes a 2D weight tensor `[rows, cols]` into planar NVFP4 or NVFP8 on `target_device`.
@@ -841,6 +1155,101 @@ mod tests {
             let yv = qv.forward(&x.to_device(&dev)?)?.to_device(&cpu)?;
             let d_mv = (&yc - &yv)?.abs()?.max_all()?.to_scalar::<f32>()?;
             assert!(d_mv < 1e-4, "{fmt:?} vulkan mv diff {d_mv}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp_importance_and_unaligned_cols_roundtrip() -> Result<()> {
+        // Test arbitrary cols=12 for NVFP8 (e.g. Bonsai low-rank rescue matrices).
+        let (rows, cols) = (24usize, 12usize);
+        let xs: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let parts = encode_nvfp8_rows(&xs, cols, None)?;
+        let back = decode_nvfp8_rows(&parts.qdata, &parts.rscale, rows, cols)?;
+        let rel = |a: &[f32], b: &[f32]| -> f32 {
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (x, y) in a.iter().zip(b) {
+                num += ((x - y) as f64).powi(2);
+                den += (*y as f64).powi(2);
+            }
+            (num / den.max(1e-20)).sqrt() as f32
+        };
+        assert!(rel(&back, &xs) < 0.04);
+
+        // Importance-weighted NVFP4 / NVFP8 (importance=None) vs naive absmax on outlier-heavy weights,
+        // and column-weighted importance moving error away from high-importance columns.
+        let (r2, c2) = (32usize, 128usize);
+        let w_data: Vec<f32> = (0..r2 * c2)
+            .map(|i| {
+                let v = (((i * 41 + 3) % 97) as f32 - 48.0) * 0.015;
+                if i % 64 == 0 { v * 8.0 } else { v }
+            })
+            .collect();
+        let imp: Vec<f32> = (0..c2).map(|c| if c % 4 == 0 { 100.0 } else { 1.0 }).collect();
+        let w = Tensor::from_vec(w_data.clone(), (r2, c2), &Device::Cpu)?;
+        for fmt in [NvfpFormat::Nvfp4, NvfpFormat::Nvfp8] {
+            let plain = NvfpWeight::quantize(&w, fmt)?.dequantize_to(DType::F32)?;
+            let iw_unif = NvfpWeight::quantize_with_importance(&w, fmt, None)?
+                .dequantize_to(DType::F32)?;
+            let err_plain = (&plain - &w)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+            let err_unif = (&iw_unif - &w)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+            assert!(
+                err_unif <= err_plain * 1.01,
+                "{fmt:?}: uniform iw {err_unif} worse than absmax {err_plain}"
+            );
+
+            let iw_col = NvfpWeight::quantize_with_importance(&w, fmt, Some(&imp))?
+                .dequantize_to(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let unif_vec = iw_unif.flatten_all()?.to_vec1::<f32>()?;
+            let imp_err = |v: &[f32]| -> f64 {
+                v.iter()
+                    .zip(&w_data)
+                    .enumerate()
+                    .filter(|(idx, _)| (idx % c2) % 4 == 0)
+                    .map(|(_, (a, b))| ((*a - *b) as f64).powi(2))
+                    .sum::<f64>()
+            };
+            assert!(
+                imp_err(&iw_col) <= imp_err(&unif_vec) * 1.01,
+                "{fmt:?}: column-weighted importance did not protect important columns"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn nvfp_cuda_forward_matches_cpu_across_m() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        assert!(dev.nvidia_gen().is_some());
+        let cpu = Device::Cpu;
+        let (rows, cols) = (48usize, 128usize);
+        let w_data: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+        let w = Tensor::from_vec(w_data, (rows, cols), &cpu)?;
+        for fmt in [NvfpFormat::Nvfp4, NvfpFormat::Nvfp8] {
+            let qc = NvfpWeight::quantize_with_importance_onto(&w, fmt, None, &cpu)?;
+            let qg = NvfpWeight::quantize_with_importance_onto(&w, fmt, None, &dev)?;
+            for m in [1usize, 4usize, 17usize] {
+                let x_data: Vec<f32> = (0..m * cols)
+                    .map(|i| (((i * 19 + 5) % 53) as f32 - 26.0) * 0.05)
+                    .collect();
+                let xc = Tensor::from_vec(x_data, (m, cols), &cpu)?;
+                let xg = xc.to_device(&dev)?;
+                let yc = qc.forward(&xc)?;
+                let yg = qg.forward(&xg)?.to_device(&cpu)?;
+                let num = (&yg - &yc)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+                let den = yc.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt().max(1e-6);
+                let rel = num / den;
+                assert!(rel < 1e-4, "{fmt:?} CUDA M={m} rel_err={rel}");
+            }
         }
         Ok(())
     }

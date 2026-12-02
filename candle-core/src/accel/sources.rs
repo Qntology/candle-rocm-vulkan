@@ -14,6 +14,7 @@ pub const ACCEL_COMMON_H: &str = include_str!("../../kernels/accel_common.h");
 pub const FLASH_ATTN_IMPL_H: &str = include_str!("../../kernels/flash_attn_impl.h");
 pub const TURBO_QUANT_IMPL_H: &str = include_str!("../../kernels/turbo_quant_impl.h");
 pub const W8A16_IMPL_H: &str = include_str!("../../kernels/w8a16_impl.h");
+pub const BONSAI_IMPL_H: &str = include_str!("../../kernels/bonsai_impl.h");
 pub const LM_HEAD_ARGMAX_IMPL_H: &str = include_str!("../../kernels/lm_head_argmax_impl.h");
 pub const DECODER_OPS_IMPL_H: &str = include_str!("../../kernels/decoder_ops_impl.h");
 pub const DELTA_RULE_IMPL_H: &str = include_str!("../../kernels/delta_rule_impl.h");

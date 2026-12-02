@@ -290,14 +290,18 @@ pub fn tile16(
     if k == 0 || !k.is_multiple_of(d.qk) || n == 0 || n > i32::MAX as usize {
         bail!("w8a16 tile16: unsupported shape n={n} k={k} for {wtype:?}")
     }
-    let (xs, xc) = elem_ctype(x.dtype())?;
+    let dt_code = dtype_code(x.dtype())?;
     if (x_off * x.dtype().size_in_bytes()) % 16 != 0 {
         bail!("w8a16 tile16: input offset {x_off} is not 16 byte aligned")
     }
     let row_bytes = (k / d.qk * wtype.type_size()) as i64;
-    let name = format!("w8a16_tile16_{}_{xs}", d.sfx);
-    let inst = format!("W8A16_TILE16_KERNEL({name}, {}, {xc})", d.ty);
-    let f = func(dev, &name, inst)?;
+    let key = pack_key(9, ggml_code(wtype), dt_code, 0, 0, 0, 0);
+    let f = cached_func(dev, key, || {
+        let (xs, xc) = elem_ctype(x.dtype())?;
+        let name = format!("w8a16_tile16_{}_{xs}", d.sfx);
+        let inst = format!("W8A16_TILE16_KERNEL({name}, {}, {xc})", d.ty);
+        Ok((name, inst))
+    })?;
     let lc = LaunchConfig {
         grid_dim: (n.div_ceil(4) as u32, rows.div_ceil(16) as u32, 1),
         block_dim: (32, 4, 1),
@@ -352,18 +356,22 @@ pub fn gate_up_silu_mv(
     if k == 0 || !k.is_multiple_of(d.qk) || n == 0 || n > i32::MAX as usize {
         bail!("w8a16 gate_up_silu_mv: unsupported shape n={n} k={k} for {wtype:?}")
     }
-    let (xs, xc) = elem_ctype(x.dtype())?;
+    let dt_code = dtype_code(x.dtype())?;
     if (x_off * x.dtype().size_in_bytes()) % 16 != 0 {
         bail!("w8a16 gate_up_silu_mv: input offset {x_off} is not 16 byte aligned")
     }
     let row_bytes = (k / d.qk * wtype.type_size()) as i64;
     let max_m = if rows == 1 { 1 } else { 8 };
-    let name = format!("w8a16_gus{max_m}_{}_{xs}", d.sfx);
-    let inst = format!(
-        "W8A16_GATE_UP_SILU_KERNEL({name}, {}, {xc}, {max_m})",
-        d.ty
-    );
-    let f = func(dev, &name, inst)?;
+    let key = pack_key(10, ggml_code(wtype), dt_code, max_m as u8, 0, 0, 0);
+    let f = cached_func(dev, key, || {
+        let (xs, xc) = elem_ctype(x.dtype())?;
+        let name = format!("w8a16_gus{max_m}_{}_{xs}", d.sfx);
+        let inst = format!(
+            "W8A16_GATE_UP_SILU_KERNEL({name}, {}, {xc}, {max_m})",
+            d.ty
+        );
+        Ok((name, inst))
+    })?;
     let lc = LaunchConfig {
         grid_dim: (n.div_ceil(4) as u32, 1, 1),
         block_dim: (32, 4, 1),

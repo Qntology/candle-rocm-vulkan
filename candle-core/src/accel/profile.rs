@@ -38,6 +38,74 @@ pub enum AccelBackend {
     Other,
 }
 
+/// NVIDIA GPU architecture generation derived from CUDA compute capability (`major.minor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NvidiaGen {
+    /// NVIDIA Blackwell (`sm_100` / `sm_110` / `sm_120+`, `cc >= 100`).
+    Blackwell,
+    /// NVIDIA Hopper (`sm_90`, `90 <= cc < 100`).
+    Hopper,
+    /// NVIDIA Ada Lovelace (`sm_89`, `89 <= cc < 90`).
+    Ada,
+    /// NVIDIA Ampere (`sm_80` / `sm_86` / `sm_87`, `80 <= cc < 89`).
+    Ampere,
+    /// NVIDIA Volta / Turing (`sm_70` / `sm_75`, `70 <= cc < 80`).
+    Turing,
+    /// Pre-Volta (`cc < 70`).
+    PreTuring,
+}
+
+impl NvidiaGen {
+    /// Classifies a CUDA compute capability `(major, minor)` into [`NvidiaGen`].
+    pub const fn from_cc(major: u32, minor: u32) -> Self {
+        let cc = major * 10 + minor;
+        if cc >= 100 {
+            Self::Blackwell
+        } else if cc >= 90 {
+            Self::Hopper
+        } else if cc >= 89 {
+            Self::Ada
+        } else if cc >= 80 {
+            Self::Ampere
+        } else if cc >= 70 {
+            Self::Turing
+        } else {
+            Self::PreTuring
+        }
+    }
+
+    /// Canonical lowercase tier identifier used in active manifests and env overrides.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Blackwell => "blackwell",
+            Self::Hopper => "hopper",
+            Self::Ada => "ada",
+            Self::Ampere => "ampere",
+            Self::Turing => "turing",
+            Self::PreTuring => "pre-turing",
+        }
+    }
+
+    /// Parses a tier string (`"blackwell"`, `"hopper"`, `"ada"`, `"ampere"`, `"turing"`, `"pre-turing"`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "blackwell" => Some(Self::Blackwell),
+            "hopper" => Some(Self::Hopper),
+            "ada" | "ada_lovelace" | "ada-lovelace" => Some(Self::Ada),
+            "ampere" => Some(Self::Ampere),
+            "turing" | "volta" => Some(Self::Turing),
+            "pre-turing" | "pascal" => Some(Self::PreTuring),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for NvidiaGen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What a device supports and which variants the automatic choices use.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccelProfile {
@@ -234,6 +302,15 @@ impl AccelProfile {
             resolve(o.value_format, o.value_bits, false),
         )
     }
+
+    /// If `self` is a CUDA GPU (`sm_<cc>`), returns its [`NvidiaGen`] classification.
+    pub fn nvidia_gen(&self) -> Option<NvidiaGen> {
+        if self.backend != AccelBackend::Cuda {
+            return None;
+        }
+        let cc: u32 = self.arch.strip_prefix("sm_")?.parse().ok()?;
+        Some(NvidiaGen::from_cc(cc / 10, cc % 10))
+    }
 }
 
 impl std::fmt::Display for AccelProfile {
@@ -366,6 +443,16 @@ mod tests {
         assert_eq!(
             p.turbo_formats(&o),
             (QuantFormat::Nvfp4, QuantFormat::TurboMse { bits: 3 })
+        );
+        assert_eq!(NvidiaGen::from_cc(12, 0), NvidiaGen::Blackwell);
+        assert_eq!(NvidiaGen::from_cc(10, 0), NvidiaGen::Blackwell);
+        assert_eq!(NvidiaGen::from_cc(9, 0), NvidiaGen::Hopper);
+        assert_eq!(NvidiaGen::from_cc(8, 9), NvidiaGen::Ada);
+        assert_eq!(NvidiaGen::from_cc(8, 6), NvidiaGen::Ampere);
+        assert_eq!(NvidiaGen::from_cc(7, 5), NvidiaGen::Turing);
+        assert_eq!(
+            AccelProfile::cuda(8, 6, 99 << 10, 80).nvidia_gen(),
+            Some(NvidiaGen::Ampere)
         );
     }
 }
