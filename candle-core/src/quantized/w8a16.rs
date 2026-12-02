@@ -25,8 +25,8 @@ const SOURCE: &str = include_str!("../../kernels/w8a16_impl.h");
 pub const MV_MAX_ROWS: usize = 8;
 
 /// Largest number of input rows handled by the Tier-2 on-chip fused tile GEMM [`tile16`]
-/// (`8 < rows <= 64`, avoiding temporary HBM dequantization staging buffers).
-pub const TILE16_MAX_ROWS: usize = 64;
+/// (`8 < rows <= 16`, single pass over weights; `M > 16` dispatches to cuBLAS Tensor Cores).
+pub const TILE16_MAX_ROWS: usize = 16;
 
 /// Launch shape of the mat-vec kernel: `warps_per_row` warps split the k range of one weight
 /// row, a thread block covers `rows_per_block` weight rows, every lane unrolls its task loop
@@ -267,7 +267,7 @@ pub fn matvec(
     }
 }
 
-/// Tier-2 on-chip fused tile GEMM (`8 < rows <= 64`, `BM = 16`, `BN = 4/block`) avoiding the
+/// Tier-2 on-chip fused tile GEMM (`8 < rows <= 16`, `BM = 16`, `BN = 4/block`) avoiding the
 /// transient HBM dequantization staging buffer while keeping exact F32 accumulation.
 #[allow(clippy::too_many_arguments)]
 pub fn tile16(
@@ -1282,7 +1282,7 @@ pub fn nvfp_mv(
     }
 }
 
-/// On-chip fused NVFP4 / NVFP8 tile16 GEMM (`8 < rows <= 64`, `BM = 16`, `BN = 4/block`) on CUDA.
+/// On-chip fused NVFP4 / NVFP8 tile16 GEMM (`8 < rows <= 16`, `BM = 16`, `BN = 4/block`) on CUDA.
 /// Accumulates in exact F32 registers with single rounding on store and zero 32 MiB HBM staging.
 #[allow(clippy::too_many_arguments)]
 pub fn nvfp_tile16(
