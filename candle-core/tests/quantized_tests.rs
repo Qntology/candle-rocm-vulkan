@@ -1770,12 +1770,15 @@ fn w8_check_forward_exact(
             assert_eq!(y.dims(), [m, n]);
             assert_eq!(y.dtype(), dtype);
             let e = w8_err(&y, &reference, m, &cols, dtype)?;
+            let is_tile16 = m > 8 && m <= 64 && exact_mv && (dev.is_cuda() || dev.is_rocm());
             let path = if m <= 8 {
                 if exact_mv {
                     "mv"
                 } else {
                     "f32-dense"
                 }
+            } else if is_tile16 {
+                "tile16"
             } else {
                 "dequant+gemm"
             };
@@ -1783,7 +1786,7 @@ fn w8_check_forward_exact(
                 "[W8A16-ACC] {label} {wtype:?} {n}x{k} m={m} in={dtype:?} path={path} max_rel={:.2e} rounding={:.2}",
                 e.rel, e.rounding
             );
-            if m <= 8 || dtype == DType::F32 {
+            if m <= 8 || is_tile16 || dtype == DType::F32 {
                 // f32 dequantized weights, f32 accumulation: only the output rounding differs.
                 if dtype == DType::F32 {
                     assert!(e.rel <= 1e-5, "{line}");
