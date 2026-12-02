@@ -188,3 +188,58 @@ B_DEV float b_apply_code(b_u32 c, float x) {
             }                                                                                     \
         }                                                                                         \
     }
+
+#if B_IS_HIP
+B_DEV b_u16 b_f2h(float f) {
+    const b_u32 x = __float_as_uint(f);
+    const b_u32 s = (x >> 16) & 0x8000u;
+    const b_u32 ax = x & 0x7fffffffu;
+    if (ax > 0x7f800000u) return (b_u16)(s | 0x7e00u);
+    if (ax >= 0x477ff000u) return (b_u16)(s | 0x7c00u);
+    if (ax < 0x38800000u) {
+        const float v = rintf(__uint_as_float(ax) * 16777216.0f);
+        return (b_u16)(s | (b_u32)v);
+    }
+    const b_u32 r = ax + 0xfffu + ((ax >> 13) & 1u);
+    return (b_u16)(s | ((r >> 13) - (112u << 10)));
+}
+#else
+B_DEV b_u16 b_f2h(float f) {
+    b_u16 h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+#endif
+
+B_DEV b_u16 b_f2bf(float f) {
+    b_u32 u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (b_u16)((u >> 16) | 0x40u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (b_u16)(u >> 16);
+}
+
+// Grid:  (clamp(ceil(nrows * (K / 128) / 256), 1, 65535), 1, 1)
+// Block: (256, 1, 1)
+// Dequantizes row range `[row0..row0 + nrows)` of Q2_0_G128 blocks `[N, (K/128)*34]` into
+// BF16 / F16 row-major `[nrows, K]` for tiled Tensor Core GEMM.
+#define BONSAI_Q2_DEQUANT_ROWS_16_KERNEL(name, CVT_FN)                                            \
+    extern "C" __global__ void __launch_bounds__(256)                                             \
+        name(const b_u8 *__restrict__ blocks, b_u16 *__restrict__ out, int row0, int nrows,       \
+             int K) {                                                                             \
+        const int nb = K >> 7;                                                                    \
+        const size_t total = (size_t)nrows * (size_t)nb;                                          \
+        const b_u8 *base = blocks + (size_t)row0 * (size_t)nb * 34u;                              \
+        for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;             \
+             idx += (size_t)gridDim.x * blockDim.x) {                                             \
+            const b_u8 *blk = base + idx * 34u;                                                   \
+            const float d = b_h2f((b_u16)((b_u32)blk[0] | ((b_u32)blk[1] << 8)));                 \
+            b_u16 *dst = out + idx * 128u;                                                        \
+            for (int bi = 0; bi < 32; ++bi) {                                                     \
+                const b_u32 qb = blk[2 + bi];                                                     \
+                dst[bi * 4 + 0] = CVT_FN(b_apply_code(qb & 3u, d));                               \
+                dst[bi * 4 + 1] = CVT_FN(b_apply_code((qb >> 2) & 3u, d));                        \
+                dst[bi * 4 + 2] = CVT_FN(b_apply_code((qb >> 4) & 3u, d));                        \
+                dst[bi * 4 + 3] = CVT_FN(b_apply_code((qb >> 6) & 3u, d));                        \
+            }                                                                                     \
+        }                                                                                         \
+    }

@@ -1005,6 +1005,44 @@ impl NvfpWeight {
                             xl.start_offset(),
                             m,
                         )?
+                    } else if in_dtype == DType::F32
+                        && super::w8a16::tensor_core_gemm_dtype(dev) != DType::F32
+                    {
+                        // Prefill (M > 8) with F32 activations on Tensor Core GPUs:
+                        // cast activations once to BF16 (`sm_80+`) or F16 (`sm_75`), dequantize
+                        // 32 MiB weight tiles to the same dtype, and accumulate in F32 via cuBLAS
+                        // (`W8A16` / `W4A16` Tensor Core path).
+                        let tc_dt = super::w8a16::tensor_core_gemm_dtype(dev);
+                        let x_tc = x_ref.to_dtype(tc_dt)?;
+                        let (xtc_st, xtc_l) = x_tc.storage_and_layout();
+                        let crate::Storage::Cuda(xtc_cs) = &*xtc_st else {
+                            bail!("nvfp cuda: converted tensor not on CUDA");
+                        };
+                        let tile_rows = (super::w8a16::dequant_tile_bytes()
+                            / (k * tc_dt.size_in_bytes()).max(1))
+                        .clamp(1, self.layout.rows);
+                        super::w8a16::gemm_tiles_f32_out(
+                            dev,
+                            xtc_cs,
+                            xtc_l.start_offset(),
+                            m,
+                            self.layout.rows,
+                            k,
+                            tile_rows,
+                            |row0, nrows| {
+                                super::w8a16::nvfp_dq_rows(
+                                    dev,
+                                    data_slice,
+                                    self.layout.bscale_off,
+                                    self.layout.rscale_off,
+                                    is_fp4,
+                                    k,
+                                    row0,
+                                    nrows,
+                                    tc_dt,
+                                )
+                            },
+                        )?
                     } else {
                         // Prefill (M > 8): 32 MiB tiled dequant + exact F32-accumulated cuBLAS GEMM
                         // (`Q1-F03` / `Q1-O03`) so large weights never allocate a full `[N, K]` buffer.
@@ -1237,7 +1275,7 @@ mod tests {
         for fmt in [NvfpFormat::Nvfp4, NvfpFormat::Nvfp8] {
             let qc = NvfpWeight::quantize_with_importance_onto(&w, fmt, None, &cpu)?;
             let qg = NvfpWeight::quantize_with_importance_onto(&w, fmt, None, &dev)?;
-            for m in [1usize, 4usize, 17usize] {
+            for m in [1usize, 4usize, 17usize, 64usize] {
                 let x_data: Vec<f32> = (0..m * cols)
                     .map(|i| (((i * 19 + 5) % 53) as f32 - 26.0) * 0.05)
                     .collect();
@@ -1248,7 +1286,8 @@ mod tests {
                 let num = (&yg - &yc)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
                 let den = yc.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt().max(1e-6);
                 let rel = num / den;
-                assert!(rel < 1e-4, "{fmt:?} CUDA M={m} rel_err={rel}");
+                let tol = if m > 8 { 1e-2 } else { 1e-4 };
+                assert!(rel < tol, "{fmt:?} CUDA M={m} rel_err={rel} >= {tol}");
             }
         }
         Ok(())
