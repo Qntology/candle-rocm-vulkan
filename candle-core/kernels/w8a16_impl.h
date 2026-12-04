@@ -116,22 +116,27 @@ W_DEV w_u16 w_f2bf(float f) {
     return (w_u16)(u >> 16);
 }
 
-// Software OCP E4M3FN and E2M1 decoders (bit exact with accel::formats).
+// Zero-serialization branchless integer/ALU decoders for OCP E4M3FN and E2M1
+// (avoids 16-way/32-way __constant__ LUT bank serialization on CUDA warps).
 W_DEV float w_e4m3_to_f(w_u32 c) {
     const w_u32 mag = c & 0x7fu;
     const float nrm = __uint_as_float((mag << 20) + (120u << 23));
     const float sub = (float)mag * 0.001953125f;
-    float v = mag >= 8u ? nrm : sub;
-    v = (c & 0x80u) ? -v : v;
-    return mag == 0x7fu ? __uint_as_float(0x7fc00000u) : v;
+    const w_u32 bits = __float_as_uint(mag >= 8u ? nrm : sub) | ((c & 0x80u) << 24);
+    return mag == 0x7fu ? __uint_as_float(0x7fc00000u) : __uint_as_float(bits);
 }
 
 W_DEV float w_fp4_to_f(w_u32 c) {
-    const w_u32 e = (c >> 1) & 3u;
-    const w_u32 m = c & 1u;
-    const float v = e == 0u ? 0.5f * (float)m : __uint_as_float(((e + 126u) << 23) | (m << 22));
-    return (c & 8u) ? -v : v;
+    const w_u32 mag = c & 7u;
+    const w_u32 e = mag >> 1;
+    const w_u32 m = mag & 1u;
+    const w_u32 nrm_bits = ((e + 126u) << 23) | (m << 22);
+    const w_u32 sub_bits = m ? 0x3f000000u : 0u;
+    return __uint_as_float((e ? nrm_bits : sub_bits) | ((c & 8u) << 28));
 }
+
+W_DEV float w_fp4_lut(w_u32 c) { return w_fp4_to_f(c); }
+W_DEV float w_e4m3_lut(w_u32 c) { return w_e4m3_to_f(c); }
 
 W_DEV w_u16 w_ld16(const w_u8 *p) { return W_LDG(reinterpret_cast<const w_u16 *>(p)); }
 
@@ -727,50 +732,104 @@ W_DEV void w8a16_lm_stage1_quant(const XT *__restrict__ x, const w_u8 *__restric
 
 // ---------------------------------------------------------------------------
 // Planar NVFP4 (E2M1 + 16-elem OCP E4M3 block scale + f32 row scale) and
-// Planar NVFP8 (OCP E4M3 + f32 row scale) exact matvec & dequant kernels.
+// Planar NVFP8 (OCP E4M3 + f32 row scale) exact matvec, dequant, tile16, and
+// fused dual-projection SwiGLU kernels.
 // ---------------------------------------------------------------------------
 
-template <typename XT, int M_MAX>
+template <typename XT, int M_MAX, int WPR, int RPB>
 W_DEV void w8a16_nvfp4_mv(const w_u8 *__restrict__ qdata, const w_u8 *__restrict__ bscale,
                           const float *__restrict__ rscale, const XT *__restrict__ x,
                           XT *__restrict__ y, const int k, const int n, const int rows) {
     const int lane = threadIdx.x;
-    const int rz = threadIdx.y;
-    const int row = blockIdx.x * 4 + rz;
-    if (row >= n) return;
-    const int nblk = k >> 4; // K divisible by 16
-    const w_u8 *qr = qdata + (w_i64)row * (k >> 1);
-    const w_u8 *bs = bscale + (w_i64)row * nblk;
-    const float row_g = rscale[row];
+    const int wy = threadIdx.y;
+    const int rz = threadIdx.z;
+    const int row = blockIdx.x * RPB + rz;
     float acc[M_MAX];
 #pragma unroll
     for (int m = 0; m < M_MAX; ++m) acc[m] = 0.0f;
 
-    for (int b = lane; b < nblk; b += 32) {
-        w_u32 lo, hi;
-        w_ld8_a8(qr + (w_i64)b * 8, lo, hi);
-        const float eff = __fmul_rn(w_e4m3_to_f(bs[b]), row_g);
-        float w0[8], w1[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            w0[i] = __fmul_rn(w_fp4_to_f((lo >> (4 * i)) & 0xfu), eff);
-            w1[i] = __fmul_rn(w_fp4_to_f((hi >> (4 * i)) & 0xfu), eff);
-        }
-        const XT *xr = x + b * 16;
-        for (int m = 0; m < rows; ++m) {
-            float xv0[8], xv1[8];
-            WIo<XT>::load8(xr + (w_i64)m * k, xv0);
-            WIo<XT>::load8(xr + (w_i64)m * k + 8, xv1);
+    float row_g = 0.0f;
+    if (row < n) {
+        const int nblk = k >> 4; // K divisible by 16
+        const w_u8 *qr = qdata + (w_i64)row * (k >> 1);
+        const w_u8 *bs = bscale + (w_i64)row * nblk;
+        row_g = rscale[row];
+
+        for (int b = wy * 32 + lane; b < nblk; b += 32 * WPR) {
+            w_u32 lo, hi;
+            w_ld8_a8(qr + (w_i64)b * 8, lo, hi);
+            const float bs_f = w_e4m3_lut(bs[b]);
+            float w0[8], w1[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                acc[m] = fmaf(w0[i], xv0[i], acc[m]);
-                acc[m] = fmaf(w1[i], xv1[i], acc[m]);
+                w0[i] = w_fp4_lut(lo >> (4 * i));
+                w1[i] = w_fp4_lut(hi >> (4 * i));
+            }
+            const XT *xr = x + b * 16;
+            if constexpr (M_MAX == 1) {
+                float xv0[8], xv1[8];
+                WIo<XT>::load8(xr, xv0);
+                WIo<XT>::load8(xr + 8, xv1);
+                float dsum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dsum = fmaf(w0[i], xv0[i], dsum);
+                    dsum = fmaf(w1[i], xv1[i], dsum);
+                }
+                acc[0] = fmaf(bs_f, dsum, acc[0]);
+            } else {
+                for (int m = 0; m < rows; ++m) {
+                    float xv0[8], xv1[8];
+                    WIo<XT>::load8(xr + (w_i64)m * k, xv0);
+                    WIo<XT>::load8(xr + (w_i64)m * k + 8, xv1);
+                    float dsum = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        dsum = fmaf(w0[i], xv0[i], dsum);
+                        dsum = fmaf(w1[i], xv1[i], dsum);
+                    }
+                    acc[m] = fmaf(bs_f, dsum, acc[m]);
+                }
             }
         }
     }
-    for (int m = 0; m < rows; ++m) {
-        const float s = w_warp32_sum(acc[m]);
-        if (lane == 0) y[(w_i64)m * n + row] = WIo<XT>::from_f(s);
+
+    if constexpr (M_MAX == 1) {
+        const float ws = w_warp32_sum(acc[0]);
+        if constexpr (WPR > 1) {
+            __shared__ float red[RPB][WPR];
+            if (lane == 0) red[rz][wy] = ws;
+            __syncthreads();
+            if (wy == 0 && lane == 0 && row < n) {
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < WPR; ++w) s += red[rz][w];
+                y[row] = WIo<XT>::from_f(__fmul_rn(s, row_g));
+            }
+        } else {
+            if (lane == 0 && row < n) y[row] = WIo<XT>::from_f(__fmul_rn(ws, row_g));
+        }
+    } else {
+        for (int m = 0; m < rows; ++m) acc[m] = w_warp32_sum(acc[m]);
+        if constexpr (WPR > 1) {
+            __shared__ float red[RPB][WPR][M_MAX];
+            if (lane == 0) {
+                for (int m = 0; m < rows; ++m) red[rz][wy][m] = acc[m];
+            }
+            __syncthreads();
+            if (wy == 0 && lane < rows && row < n) {
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < WPR; ++w) s += red[rz][w][lane];
+                y[(w_i64)lane * n + row] = WIo<XT>::from_f(__fmul_rn(s, row_g));
+            }
+        } else {
+            if (lane == 0 && row < n) {
+                for (int m = 0; m < rows; ++m) {
+                    y[(w_i64)m * n + row] = WIo<XT>::from_f(__fmul_rn(acc[m], row_g));
+                }
+            }
+        }
     }
 }
 
@@ -786,12 +845,12 @@ W_DEV void w8a16_nvfp4_dq(const w_u8 *__restrict__ qdata, const w_u8 *__restrict
         const int b = (int)(idx - (w_i64)row * nblk_row);
         w_u32 lo, hi;
         w_ld8_a8(qdata + idx * 8, lo, hi);
-        const float eff = __fmul_rn(w_e4m3_to_f(bscale[idx]), rscale[row]);
+        const float eff = __fmul_rn(w_e4m3_lut(bscale[idx]), rscale[row]);
         float w0[8], w1[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            w0[i] = __fmul_rn(w_fp4_to_f((lo >> (4 * i)) & 0xfu), eff);
-            w1[i] = __fmul_rn(w_fp4_to_f((hi >> (4 * i)) & 0xfu), eff);
+            w0[i] = __fmul_rn(w_fp4_lut(lo >> (4 * i)), eff);
+            w1[i] = __fmul_rn(w_fp4_lut(hi >> (4 * i)), eff);
         }
         OT *dst = y + (w_i64)row * k + b * 16;
         WIo<OT>::store8(dst, w0);
@@ -799,38 +858,83 @@ W_DEV void w8a16_nvfp4_dq(const w_u8 *__restrict__ qdata, const w_u8 *__restrict
     }
 }
 
-template <typename XT, int M_MAX>
+template <typename XT, int M_MAX, int WPR, int RPB>
 W_DEV void w8a16_nvfp8_mv(const w_u8 *__restrict__ qdata, const float *__restrict__ rscale,
                           const XT *__restrict__ x, XT *__restrict__ y, const int k, const int n,
                           const int rows) {
     const int lane = threadIdx.x;
-    const int rz = threadIdx.y;
-    const int row = blockIdx.x * 4 + rz;
-    if (row >= n) return;
-    const int ngrp = k >> 3; // groups of 8
-    const w_u8 *qr = qdata + (w_i64)row * k;
-    const float row_g = rscale[row];
+    const int wy = threadIdx.y;
+    const int rz = threadIdx.z;
+    const int row = blockIdx.x * RPB + rz;
     float acc[M_MAX];
 #pragma unroll
     for (int m = 0; m < M_MAX; ++m) acc[m] = 0.0f;
 
-    for (int g = lane; g < ngrp; g += 32) {
-        w_u32 lo, hi;
-        w_ld8_a8(qr + (w_i64)g * 8, lo, hi);
-        float w[8];
+    float row_g = 0.0f;
+    if (row < n) {
+        const int ngrp = k >> 3; // groups of 8
+        const w_u8 *qr = qdata + (w_i64)row * k;
+        row_g = rscale[row];
+
+        for (int g = wy * 32 + lane; g < ngrp; g += 32 * WPR) {
+            w_u32 lo, hi;
+            w_ld8_a8(qr + (w_i64)g * 8, lo, hi);
+            float w[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) w[i] = __fmul_rn(w_e4m3_to_f(W_BYTE(lo, hi, i)), row_g);
-        const XT *xr = x + g * 8;
-        for (int m = 0; m < rows; ++m) {
-            float xv[8];
-            WIo<XT>::load8(xr + (w_i64)m * k, xv);
+            for (int i = 0; i < 8; ++i) w[i] = w_e4m3_lut(W_BYTE(lo, hi, i));
+            const XT *xr = x + g * 8;
+            if constexpr (M_MAX == 1) {
+                float xv[8];
+                WIo<XT>::load8(xr, xv);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[m] = fmaf(w[i], xv[i], acc[m]);
+                for (int i = 0; i < 8; ++i) acc[0] = fmaf(w[i], xv[i], acc[0]);
+            } else {
+                for (int m = 0; m < rows; ++m) {
+                    float xv[8];
+                    WIo<XT>::load8(xr + (w_i64)m * k, xv);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[m] = fmaf(w[i], xv[i], acc[m]);
+                }
+            }
         }
     }
-    for (int m = 0; m < rows; ++m) {
-        const float s = w_warp32_sum(acc[m]);
-        if (lane == 0) y[(w_i64)m * n + row] = WIo<XT>::from_f(s);
+
+    if constexpr (M_MAX == 1) {
+        const float ws = w_warp32_sum(acc[0]);
+        if constexpr (WPR > 1) {
+            __shared__ float red[RPB][WPR];
+            if (lane == 0) red[rz][wy] = ws;
+            __syncthreads();
+            if (wy == 0 && lane == 0 && row < n) {
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < WPR; ++w) s += red[rz][w];
+                y[row] = WIo<XT>::from_f(__fmul_rn(s, row_g));
+            }
+        } else {
+            if (lane == 0 && row < n) y[row] = WIo<XT>::from_f(__fmul_rn(ws, row_g));
+        }
+    } else {
+        for (int m = 0; m < rows; ++m) acc[m] = w_warp32_sum(acc[m]);
+        if constexpr (WPR > 1) {
+            __shared__ float red[RPB][WPR][M_MAX];
+            if (lane == 0) {
+                for (int m = 0; m < rows; ++m) red[rz][wy][m] = acc[m];
+            }
+            __syncthreads();
+            if (wy == 0 && lane < rows && row < n) {
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < WPR; ++w) s += red[rz][w][lane];
+                y[(w_i64)lane * n + row] = WIo<XT>::from_f(__fmul_rn(s, row_g));
+            }
+        } else {
+            if (lane == 0 && row < n) {
+                for (int m = 0; m < rows; ++m) {
+                    y[(w_i64)m * n + row] = WIo<XT>::from_f(__fmul_rn(acc[m], row_g));
+                }
+            }
+        }
     }
 }
 
@@ -848,18 +952,256 @@ W_DEV void w8a16_nvfp8_dq(const w_u8 *__restrict__ qdata, const float *__restric
         const float row_g = rscale[row];
         float w[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) w[i] = __fmul_rn(w_e4m3_to_f(W_BYTE(lo, hi, i)), row_g);
+        for (int i = 0; i < 8; ++i) w[i] = __fmul_rn(w_e4m3_lut(W_BYTE(lo, hi, i)), row_g);
         WIo<OT>::store8(y + (w_i64)row * k + g * 8, w);
     }
 }
 
-#define W8A16_NVFP4_MV_KERNEL(name, XT, M_MAX)                                                     \
-    extern "C" __global__ void __launch_bounds__(128)                                              \
+template <typename XT>
+W_DEV void w8a16_nvfp4_tile16(const w_u8 *__restrict__ qdata, const w_u8 *__restrict__ bscale,
+                              const float *__restrict__ rscale, const XT *__restrict__ x,
+                              XT *__restrict__ y, const int k, const int n, const int rows) {
+    const int lane = threadIdx.x;
+    const int rz = threadIdx.y;
+    const int col = blockIdx.x * 4 + rz;
+    const int m0 = blockIdx.y * 16;
+    if (col >= n || m0 >= rows) return;
+    const int m_cnt = (rows - m0 < 16) ? (rows - m0) : 16;
+    const int nblk = k >> 4;
+    const w_u8 *qr = qdata + (w_i64)col * (k >> 1);
+    const w_u8 *bs = bscale + (w_i64)col * nblk;
+    const float row_g = rscale[col];
+
+    float acc[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+    for (int b = lane; b < nblk; b += 32) {
+        w_u32 lo, hi;
+        w_ld8_a8(qr + (w_i64)b * 8, lo, hi);
+        const float bs_f = w_e4m3_lut(bs[b]);
+        float w0[8], w1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            w0[i] = w_fp4_lut(lo >> (4 * i));
+            w1[i] = w_fp4_lut(hi >> (4 * i));
+        }
+        const XT *xr = x + (w_i64)m0 * k + b * 16;
+        for (int m = 0; m < m_cnt; ++m) {
+            float xv0[8], xv1[8];
+            WIo<XT>::load8(xr + (w_i64)m * k, xv0);
+            WIo<XT>::load8(xr + (w_i64)m * k + 8, xv1);
+            float dsum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dsum = fmaf(w0[i], xv0[i], dsum);
+                dsum = fmaf(w1[i], xv1[i], dsum);
+            }
+            acc[m] = fmaf(bs_f, dsum, acc[m]);
+        }
+    }
+
+    for (int m = 0; m < m_cnt; ++m) {
+        const float s = w_warp32_sum(acc[m]);
+        if (lane == 0) y[(w_i64)(m0 + m) * n + col] = WIo<XT>::from_f(__fmul_rn(s, row_g));
+    }
+}
+
+template <typename XT>
+W_DEV void w8a16_nvfp8_tile16(const w_u8 *__restrict__ qdata, const float *__restrict__ rscale,
+                              const XT *__restrict__ x, XT *__restrict__ y, const int k,
+                              const int n, const int rows) {
+    const int lane = threadIdx.x;
+    const int rz = threadIdx.y;
+    const int col = blockIdx.x * 4 + rz;
+    const int m0 = blockIdx.y * 16;
+    if (col >= n || m0 >= rows) return;
+    const int m_cnt = (rows - m0 < 16) ? (rows - m0) : 16;
+    const int ngrp = k >> 3;
+    const w_u8 *qr = qdata + (w_i64)col * k;
+    const float row_g = rscale[col];
+
+    float acc[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+    for (int g = lane; g < ngrp; g += 32) {
+        w_u32 lo, hi;
+        w_ld8_a8(qr + (w_i64)g * 8, lo, hi);
+        float w[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) w[i] = w_e4m3_lut(W_BYTE(lo, hi, i));
+        const XT *xr = x + (w_i64)m0 * k + g * 8;
+        for (int m = 0; m < m_cnt; ++m) {
+            float xv[8];
+            WIo<XT>::load8(xr + (w_i64)m * k, xv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[m] = fmaf(w[i], xv[i], acc[m]);
+        }
+    }
+
+    for (int m = 0; m < m_cnt; ++m) {
+        const float s = w_warp32_sum(acc[m]);
+        if (lane == 0) y[(w_i64)(m0 + m) * n + col] = WIo<XT>::from_f(__fmul_rn(s, row_g));
+    }
+}
+
+template <typename XT, int M_MAX>
+W_DEV void w8a16_nvfp4_gate_up_silu_mv(
+    const w_u8 *__restrict__ qg, const w_u8 *__restrict__ bsg, const float *__restrict__ rsg,
+    const w_u8 *__restrict__ qu, const w_u8 *__restrict__ bsu, const float *__restrict__ rsu,
+    const XT *__restrict__ x, XT *__restrict__ y, const int k, const int n, const int rows) {
+    const int lane = threadIdx.x;
+    const int rz = threadIdx.y;
+    const int col = blockIdx.x * 4 + rz;
+    if (col >= n || rows <= 0 || rows > M_MAX) return;
+    const int nblk = k >> 4;
+    const w_u8 *qgr = qg + (w_i64)col * (k >> 1);
+    const w_u8 *bsgr = bsg + (w_i64)col * nblk;
+    const float rgg = rsg[col];
+    const w_u8 *qur = qu + (w_i64)col * (k >> 1);
+    const w_u8 *bsur = bsu + (w_i64)col * nblk;
+    const float rgu = rsu[col];
+
+    float acc_g[M_MAX], acc_u[M_MAX];
+#pragma unroll
+    for (int m = 0; m < M_MAX; ++m) {
+        acc_g[m] = 0.0f;
+        acc_u[m] = 0.0f;
+    }
+
+    for (int b = lane; b < nblk; b += 32) {
+        w_u32 glo, ghi, ulo, uhi;
+        w_ld8_a8(qgr + (w_i64)b * 8, glo, ghi);
+        w_ld8_a8(qur + (w_i64)b * 8, ulo, uhi);
+        const float bg = w_e4m3_lut(bsgr[b]);
+        const float bu = w_e4m3_lut(bsur[b]);
+        float wg0[8], wg1[8], wu0[8], wu1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            wg0[i] = w_fp4_lut(glo >> (4 * i));
+            wg1[i] = w_fp4_lut(ghi >> (4 * i));
+            wu0[i] = w_fp4_lut(ulo >> (4 * i));
+            wu1[i] = w_fp4_lut(uhi >> (4 * i));
+        }
+        const XT *xr = x + b * 16;
+        if constexpr (M_MAX == 1) {
+            float xv0[8], xv1[8];
+            WIo<XT>::load8(xr, xv0);
+            WIo<XT>::load8(xr + 8, xv1);
+            float dg = 0.0f, du = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dg = fmaf(wg0[i], xv0[i], dg);
+                dg = fmaf(wg1[i], xv1[i], dg);
+                du = fmaf(wu0[i], xv0[i], du);
+                du = fmaf(wu1[i], xv1[i], du);
+            }
+            acc_g[0] = fmaf(bg, dg, acc_g[0]);
+            acc_u[0] = fmaf(bu, du, acc_u[0]);
+        } else {
+            for (int m = 0; m < rows; ++m) {
+                float xv0[8], xv1[8];
+                WIo<XT>::load8(xr + (w_i64)m * k, xv0);
+                WIo<XT>::load8(xr + (w_i64)m * k + 8, xv1);
+                float dg = 0.0f, du = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dg = fmaf(wg0[i], xv0[i], dg);
+                    dg = fmaf(wg1[i], xv1[i], dg);
+                    du = fmaf(wu0[i], xv0[i], du);
+                    du = fmaf(wu1[i], xv1[i], du);
+                }
+                acc_g[m] = fmaf(bg, dg, acc_g[m]);
+                acc_u[m] = fmaf(bu, du, acc_u[m]);
+            }
+        }
+    }
+
+    for (int m = 0; m < rows; ++m) {
+        const float g = __fmul_rn(w_warp32_sum(acc_g[m]), rgg);
+        const float u = __fmul_rn(w_warp32_sum(acc_u[m]), rgu);
+        if (lane == 0) {
+            const float out = (g / (1.0f + expf(-g))) * u;
+            y[(w_i64)m * n + col] = WIo<XT>::from_f(out);
+        }
+    }
+}
+
+template <typename XT, int M_MAX>
+W_DEV void w8a16_nvfp8_gate_up_silu_mv(
+    const w_u8 *__restrict__ qg, const float *__restrict__ rsg,
+    const w_u8 *__restrict__ qu, const float *__restrict__ rsu,
+    const XT *__restrict__ x, XT *__restrict__ y, const int k, const int n, const int rows) {
+    const int lane = threadIdx.x;
+    const int rz = threadIdx.y;
+    const int col = blockIdx.x * 4 + rz;
+    if (col >= n || rows <= 0 || rows > M_MAX) return;
+    const int ngrp = k >> 3;
+    const w_u8 *qgr = qg + (w_i64)col * k;
+    const float rgg = rsg[col];
+    const w_u8 *qur = qu + (w_i64)col * k;
+    const float rgu = rsu[col];
+
+    float acc_g[M_MAX], acc_u[M_MAX];
+#pragma unroll
+    for (int m = 0; m < M_MAX; ++m) {
+        acc_g[m] = 0.0f;
+        acc_u[m] = 0.0f;
+    }
+
+    for (int g = lane; g < ngrp; g += 32) {
+        w_u32 glo, ghi, ulo, uhi;
+        w_ld8_a8(qgr + (w_i64)g * 8, glo, ghi);
+        w_ld8_a8(qur + (w_i64)g * 8, ulo, uhi);
+        float wg[8], wu[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            wg[i] = w_e4m3_lut(W_BYTE(glo, ghi, i));
+            wu[i] = w_e4m3_lut(W_BYTE(ulo, uhi, i));
+        }
+        const XT *xr = x + g * 8;
+        if constexpr (M_MAX == 1) {
+            float xv[8];
+            WIo<XT>::load8(xr, xv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc_g[0] = fmaf(wg[i], xv[i], acc_g[0]);
+                acc_u[0] = fmaf(wu[i], xv[i], acc_u[0]);
+            }
+        } else {
+            for (int m = 0; m < rows; ++m) {
+                float xv[8];
+                WIo<XT>::load8(xr + (w_i64)m * k, xv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc_g[m] = fmaf(wg[i], xv[i], acc_g[m]);
+                    acc_u[m] = fmaf(wu[i], xv[i], acc_u[m]);
+                }
+            }
+        }
+    }
+
+    for (int m = 0; m < rows; ++m) {
+        const float g = __fmul_rn(w_warp32_sum(acc_g[m]), rgg);
+        const float u = __fmul_rn(w_warp32_sum(acc_u[m]), rgu);
+        if (lane == 0) {
+            const float out = (g / (1.0f + expf(-g))) * u;
+            y[(w_i64)m * n + col] = WIo<XT>::from_f(out);
+        }
+    }
+}
+
+#define W8A16_NVFP4_MV_WPR_KERNEL(name, XT, M_MAX, WPR, RPB)                                       \
+    extern "C" __global__ void __launch_bounds__(32 * (WPR) * (RPB))                               \
         name(const w_u8 *__restrict__ qdata, const w_u8 *__restrict__ bscale,                      \
              const float *__restrict__ rscale, const XT *__restrict__ x, XT *__restrict__ y,       \
              int k, int n, int rows) {                                                             \
-        w8a16_nvfp4_mv<XT, M_MAX>(qdata, bscale, rscale, x, y, k, n, rows);                        \
+        w8a16_nvfp4_mv<XT, M_MAX, WPR, RPB>(qdata, bscale, rscale, x, y, k, n, rows);              \
     }
+
+#define W8A16_NVFP4_MV_KERNEL(name, XT, M_MAX)                                                     \
+    W8A16_NVFP4_MV_WPR_KERNEL(name, XT, M_MAX, 1, 4)
 
 #define W8A16_NVFP4_DQ_KERNEL(name, OT)                                                            \
     extern "C" __global__ void name(const w_u8 *__restrict__ qdata,                                \
@@ -869,18 +1211,53 @@ W_DEV void w8a16_nvfp8_dq(const w_u8 *__restrict__ qdata, const float *__restric
         w8a16_nvfp4_dq<OT>(qdata, bscale, rscale, y, k, n);                                        \
     }
 
-#define W8A16_NVFP8_MV_KERNEL(name, XT, M_MAX)                                                     \
+#define W8A16_NVFP4_TILE16_KERNEL(name, XT)                                                        \
     extern "C" __global__ void __launch_bounds__(128)                                              \
+        name(const w_u8 *__restrict__ qdata, const w_u8 *__restrict__ bscale,                      \
+             const float *__restrict__ rscale, const XT *__restrict__ x, XT *__restrict__ y,       \
+             int k, int n, int rows) {                                                             \
+        w8a16_nvfp4_tile16<XT>(qdata, bscale, rscale, x, y, k, n, rows);                           \
+    }
+
+#define W8A16_NVFP4_GUS_KERNEL(name, XT, M_MAX)                                                    \
+    extern "C" __global__ void __launch_bounds__(128)                                              \
+        name(const w_u8 *__restrict__ qg, const w_u8 *__restrict__ bsg,                            \
+             const float *__restrict__ rsg, const w_u8 *__restrict__ qu,                           \
+             const w_u8 *__restrict__ bsu, const float *__restrict__ rsu,                          \
+             const XT *__restrict__ x, XT *__restrict__ y, int k, int n, int rows) {               \
+        w8a16_nvfp4_gate_up_silu_mv<XT, M_MAX>(qg, bsg, rsg, qu, bsu, rsu, x, y, k, n, rows);      \
+    }
+
+#define W8A16_NVFP8_MV_WPR_KERNEL(name, XT, M_MAX, WPR, RPB)                                       \
+    extern "C" __global__ void __launch_bounds__(32 * (WPR) * (RPB))                               \
         name(const w_u8 *__restrict__ qdata, const float *__restrict__ rscale,                     \
              const XT *__restrict__ x, XT *__restrict__ y, int k, int n, int rows) {               \
-        w8a16_nvfp8_mv<XT, M_MAX>(qdata, rscale, x, y, k, n, rows);                                \
+        w8a16_nvfp8_mv<XT, M_MAX, WPR, RPB>(qdata, rscale, x, y, k, n, rows);                      \
     }
+
+#define W8A16_NVFP8_MV_KERNEL(name, XT, M_MAX)                                                     \
+    W8A16_NVFP8_MV_WPR_KERNEL(name, XT, M_MAX, 1, 4)
 
 #define W8A16_NVFP8_DQ_KERNEL(name, OT)                                                            \
     extern "C" __global__ void name(const w_u8 *__restrict__ qdata,                                \
                                     const float *__restrict__ rscale, OT *__restrict__ y, int k,   \
                                     int n) {                                                       \
         w8a16_nvfp8_dq<OT>(qdata, rscale, y, k, n);                                                \
+    }
+
+#define W8A16_NVFP8_TILE16_KERNEL(name, XT)                                                        \
+    extern "C" __global__ void __launch_bounds__(128)                                              \
+        name(const w_u8 *__restrict__ qdata, const float *__restrict__ rscale,                     \
+             const XT *__restrict__ x, XT *__restrict__ y, int k, int n, int rows) {               \
+        w8a16_nvfp8_tile16<XT>(qdata, rscale, x, y, k, n, rows);                                   \
+    }
+
+#define W8A16_NVFP8_GUS_KERNEL(name, XT, M_MAX)                                                    \
+    extern "C" __global__ void __launch_bounds__(128)                                              \
+        name(const w_u8 *__restrict__ qg, const float *__restrict__ rsg,                           \
+             const w_u8 *__restrict__ qu, const float *__restrict__ rsu,                           \
+             const XT *__restrict__ x, XT *__restrict__ y, int k, int n, int rows) {               \
+        w8a16_nvfp8_gate_up_silu_mv<XT, M_MAX>(qg, rsg, qu, rsu, x, y, k, n, rows);                \
     }
 
 // ---------------------------------------------------------------------------

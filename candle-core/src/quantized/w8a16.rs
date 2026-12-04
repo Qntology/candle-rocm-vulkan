@@ -25,8 +25,8 @@ const SOURCE: &str = include_str!("../../kernels/w8a16_impl.h");
 pub const MV_MAX_ROWS: usize = 8;
 
 /// Largest number of input rows handled by the Tier-2 on-chip fused tile GEMM [`tile16`]
-/// (`8 < rows <= 64`, avoiding temporary HBM dequantization staging buffers).
-pub const TILE16_MAX_ROWS: usize = 64;
+/// (`8 < rows <= 16`, single pass over weights; `M > 16` dispatches to cuBLAS Tensor Cores).
+pub const TILE16_MAX_ROWS: usize = 16;
 
 /// Launch shape of the mat-vec kernel: `warps_per_row` warps split the k range of one weight
 /// row, a thread block covers `rows_per_block` weight rows, every lane unrolls its task loop
@@ -267,7 +267,7 @@ pub fn matvec(
     }
 }
 
-/// Tier-2 on-chip fused tile GEMM (`8 < rows <= 64`, `BM = 16`, `BN = 4/block`) avoiding the
+/// Tier-2 on-chip fused tile GEMM (`8 < rows <= 16`, `BM = 16`, `BN = 4/block`) avoiding the
 /// transient HBM dequantization staging buffer while keeping exact F32 accumulation.
 #[allow(clippy::too_many_arguments)]
 pub fn tile16(
@@ -290,14 +290,18 @@ pub fn tile16(
     if k == 0 || !k.is_multiple_of(d.qk) || n == 0 || n > i32::MAX as usize {
         bail!("w8a16 tile16: unsupported shape n={n} k={k} for {wtype:?}")
     }
-    let (xs, xc) = elem_ctype(x.dtype())?;
+    let dt_code = dtype_code(x.dtype())?;
     if (x_off * x.dtype().size_in_bytes()) % 16 != 0 {
         bail!("w8a16 tile16: input offset {x_off} is not 16 byte aligned")
     }
     let row_bytes = (k / d.qk * wtype.type_size()) as i64;
-    let name = format!("w8a16_tile16_{}_{xs}", d.sfx);
-    let inst = format!("W8A16_TILE16_KERNEL({name}, {}, {xc})", d.ty);
-    let f = func(dev, &name, inst)?;
+    let key = pack_key(9, ggml_code(wtype), dt_code, 0, 0, 0, 0);
+    let f = cached_func(dev, key, || {
+        let (xs, xc) = elem_ctype(x.dtype())?;
+        let name = format!("w8a16_tile16_{}_{xs}", d.sfx);
+        let inst = format!("W8A16_TILE16_KERNEL({name}, {}, {xc})", d.ty);
+        Ok((name, inst))
+    })?;
     let lc = LaunchConfig {
         grid_dim: (n.div_ceil(4) as u32, rows.div_ceil(16) as u32, 1),
         block_dim: (32, 4, 1),
@@ -352,18 +356,22 @@ pub fn gate_up_silu_mv(
     if k == 0 || !k.is_multiple_of(d.qk) || n == 0 || n > i32::MAX as usize {
         bail!("w8a16 gate_up_silu_mv: unsupported shape n={n} k={k} for {wtype:?}")
     }
-    let (xs, xc) = elem_ctype(x.dtype())?;
+    let dt_code = dtype_code(x.dtype())?;
     if (x_off * x.dtype().size_in_bytes()) % 16 != 0 {
         bail!("w8a16 gate_up_silu_mv: input offset {x_off} is not 16 byte aligned")
     }
     let row_bytes = (k / d.qk * wtype.type_size()) as i64;
     let max_m = if rows == 1 { 1 } else { 8 };
-    let name = format!("w8a16_gus{max_m}_{}_{xs}", d.sfx);
-    let inst = format!(
-        "W8A16_GATE_UP_SILU_KERNEL({name}, {}, {xc}, {max_m})",
-        d.ty
-    );
-    let f = func(dev, &name, inst)?;
+    let key = pack_key(10, ggml_code(wtype), dt_code, max_m as u8, 0, 0, 0);
+    let f = cached_func(dev, key, || {
+        let (xs, xc) = elem_ctype(x.dtype())?;
+        let name = format!("w8a16_gus{max_m}_{}_{xs}", d.sfx);
+        let inst = format!(
+            "W8A16_GATE_UP_SILU_KERNEL({name}, {}, {xc}, {max_m})",
+            d.ty
+        );
+        Ok((name, inst))
+    })?;
     let lc = LaunchConfig {
         grid_dim: (n.div_ceil(4) as u32, 1, 1),
         block_dim: (32, 4, 1),
@@ -399,6 +407,58 @@ pub fn gate_up_silu_mv(
     }
 }
 
+/// Dequantizes `elems` weights of type `wtype` starting at `w` into pre-allocated device pointer
+/// `out_ptr` (holding at least `elems` elements of `out` dtype). Only supports GGML block types with
+/// a direct decoder (`Q8_0`, `Q4_0`, `Q4K`, `Q5K`, `Q6K`).
+pub fn dequantize_blocks_into_ptr(
+    dev: &CudaDevice,
+    w: &CudaView<u8>,
+    wtype: GgmlDType,
+    elems: usize,
+    out: DType,
+    out_ptr: u64,
+) -> Result<()> {
+    let Some(d) = decoder(wtype) else {
+        bail!("w8a16 dequantize_blocks_into_ptr: unsupported weight type {wtype:?}")
+    };
+    if !elems.is_multiple_of(d.qk) {
+        bail!(
+            "w8a16 dequantize: {elems} elements is not a multiple of {}",
+            d.qk
+        )
+    }
+    let nblocks = elems / d.qk;
+    if w.len() < nblocks * wtype.type_size() {
+        bail!(
+            "w8a16 dequantize: {} bytes for {elems} {wtype:?} weights",
+            w.len()
+        )
+    }
+    if nblocks == 0 {
+        return Ok(());
+    }
+    let (osfx, octype) = elem_ctype(out)?;
+    let out_code = dtype_code(out)?;
+    let key = pack_key(2, ggml_code(wtype), out_code, 0, 0, 0, 0);
+    let f = cached_func(dev, key, || {
+        let name = format!("w8a16_dq_{}_{osfx}", d.sfx);
+        let inst = format!("W8A16_DQ_KERNEL({name}, {}, {octype})", d.ty);
+        Ok((name, inst))
+    })?;
+    let threads = 256;
+    let lc = LaunchConfig {
+        grid_dim: (grid_1d(nblocks * d.tasks, threads), 1, 1),
+        block_dim: (threads as u32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let nb = nblocks as i64;
+    let stream = dev.cuda_stream();
+    let mut b = stream.launch_builder(&f);
+    b.arg(w).arg(&out_ptr).arg(&nb);
+    unsafe { b.launch(lc) }.w()?;
+    Ok(())
+}
+
 /// Dequantizes `elems` weights of type `wtype` starting at the (block aligned) start of `w`
 /// into a fresh buffer of `out` dtype (f32 / f16 / bf16), on the device.
 pub fn dequantize(
@@ -418,44 +478,15 @@ pub fn dequantize(
             }
         };
     }
-    if let Some(d) = decoder(wtype) {
-        if !elems.is_multiple_of(d.qk) {
-            bail!(
-                "w8a16 dequantize: {elems} elements is not a multiple of {}",
-                d.qk
-            )
-        }
-        let nblocks = elems / d.qk;
-        if w.len() < nblocks * wtype.type_size() {
-            bail!(
-                "w8a16 dequantize: {} bytes for {elems} {wtype:?} weights",
-                w.len()
-            )
-        }
-        let out_code = dtype_code(out)?;
-        let key = pack_key(2, ggml_code(wtype), out_code, 0, 0, 0, 0);
-        let f = cached_func(dev, key, || {
-            let name = format!("w8a16_dq_{}_{osfx}", d.sfx);
-            let inst = format!("W8A16_DQ_KERNEL({name}, {}, {octype})", d.ty);
-            Ok((name, inst))
-        })?;
-        let threads = 256;
-        let lc = LaunchConfig {
-            grid_dim: (grid_1d(nblocks * d.tasks, threads), 1, 1),
-            block_dim: (threads as u32, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let nb = nblocks as i64;
+    if decoder(wtype).is_some() {
+        use cudarc::driver::DevicePtrMut;
+        let stream = dev.cuda_stream();
         macro_rules! run {
             ($t:ty) => {{
-                // SAFETY: every output element is written by the kernel.
                 let mut y = unsafe { dev.alloc::<$t>(elems.max(1))? };
-                if nblocks > 0 {
-                    let stream = dev.cuda_stream();
-                    let mut b = stream.launch_builder(&f);
-                    b.arg(w).arg(&mut y).arg(&nb);
-                    // SAFETY: the arguments match W8A16_DQ_KERNEL.
-                    unsafe { b.launch(lc) }.w()?;
+                if elems > 0 {
+                    let (out_ptr, _gy) = y.device_ptr_mut(&stream);
+                    dequantize_blocks_into_ptr(dev, w, wtype, elems, out, out_ptr)?;
                 }
                 Ok(CudaStorage::wrap_cuda_slice(y, dev.clone()))
             }};
@@ -568,6 +599,242 @@ pub fn prefill_gemm_mode() -> PrefillGemm {
             _ => PrefillGemm::Exact,
         }
     })
+}
+
+/// Best Tensor Core operand dtype for `M > 8` tiled GEMM on `dev`:
+/// * `sm_80+` (Ampere/Ada/Hopper/Blackwell): `BF16` (wide dynamic range matches BF16-trained weights, zero FP16 > 65504 overflow)
+/// * `sm_75` (Turing): `F16` Tensor Core
+/// * `< sm_75`: `F32` (no Tensor Core fallback)
+pub fn tensor_core_gemm_dtype(dev: &CudaDevice) -> DType {
+    let (major, minor) = dev.compute_cap();
+    if major >= 8 {
+        DType::BF16
+    } else if major == 7 && minor >= 5 {
+        DType::F16
+    } else {
+        DType::F32
+    }
+}
+
+/// Workspace-reusing variant of [`gemm_tiles_f32_out`]: `fill_tile(row0, nrows, dst_ptr)` writes
+/// each tile directly into `dev.workspaces()` slot `"w8a16_dq_tile"`, zeroing per-layer allocs.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_tiles_f32_out_ws(
+    dev: &CudaDevice,
+    x: &CudaStorage,
+    x_off: usize,
+    rows: usize,
+    n: usize,
+    k: usize,
+    tile_rows: usize,
+    mut fill_tile: impl FnMut(usize, usize, u64) -> Result<()>,
+) -> Result<CudaStorage> {
+    use crate::backend::BackendStorage;
+    use cudarc::driver::{DevicePtr, DevicePtrMut};
+    let dtype = x.dtype();
+    if !matches!(dtype, DType::F16 | DType::BF16) {
+        bail!("w8a16 gemm_tiles_f32_out_ws: expected F16/BF16 input, got {dtype:?}");
+    }
+    if rows == 0 || n == 0 || k == 0 || tile_rows == 0 {
+        bail!("w8a16 gemm_tiles_f32_out_ws: empty problem rows={rows} n={n} k={k} tile={tile_rows}");
+    }
+    let max = i32::MAX as usize;
+    if rows > max || n > max || k > max {
+        bail!("w8a16 gemm_tiles_f32_out_ws: shape rows={rows} n={n} k={k} too large");
+    }
+    let tile_bytes = tile_rows * k * dtype.size_in_bytes();
+    let stream = dev.cuda_stream();
+    macro_rules! run_tc {
+        ($s:expr) => {{
+            let xv = $s.slice(x_off..x_off + rows * k);
+            let mut out = unsafe { dev.alloc::<f32>(rows * n)? };
+            let mut ws = dev.workspaces();
+            let tile_ptr = ws.ensure(dev, "w8a16_dq_tile", tile_bytes)?;
+            let mut n0 = 0usize;
+            while n0 < n {
+                let tn = tile_rows.min(n - n0);
+                fill_tile(n0, tn, tile_ptr)?;
+                let (b, _gb) = xv.device_ptr(&stream);
+                let (c, _gc) = out.device_ptr_mut(&stream);
+                let c = c + (n0 * std::mem::size_of::<f32>()) as u64;
+                unsafe { gemm_ex(dev, dtype, GemmKind::F32Out, tn, rows, k, tile_ptr, b, c, n) }?;
+                n0 += tn;
+            }
+            drop(ws);
+            Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+        }};
+    }
+    match &x.slice {
+        CudaStorageSlice::F16(s) => run_tc!(s),
+        CudaStorageSlice::BF16(s) => run_tc!(s),
+        _ => unreachable!(),
+    }
+}
+
+/// Workspace-reusing variant of [`gemm_tiles`]: `fill_tile(row0, nrows, dst_ptr)` writes each
+/// dequantized tile directly into `dev.workspaces()` slot `"w8a16_dq_tile"`, eliminating per-layer
+/// 32 MiB `cuMemAlloc`/`cuMemFree` stalls on Windows WDDM and Linux drivers.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_tiles_ws(
+    dev: &CudaDevice,
+    x: &CudaStorage,
+    x_off: usize,
+    rows: usize,
+    n: usize,
+    k: usize,
+    tile_rows: usize,
+    mut fill_tile: impl FnMut(usize, usize, u64) -> Result<()>,
+) -> Result<CudaStorage> {
+    use crate::backend::BackendStorage;
+    use cudarc::driver::{DevicePtr, DevicePtrMut};
+    let dtype = x.dtype();
+    if rows == 0 || n == 0 || k == 0 || tile_rows == 0 {
+        bail!("w8a16 gemm_tiles_ws: empty problem rows={rows} n={n} k={k} tile={tile_rows}")
+    }
+    let max = i32::MAX as usize;
+    if rows > max || n > max || k > max {
+        bail!("w8a16 gemm_tiles_ws: shape rows={rows} n={n} k={k} too large")
+    }
+    let kind = match prefill_gemm_mode() {
+        PrefillGemm::Matmul if tile_rows >= n => GemmKind::Matmul,
+        PrefillGemm::Staged if dtype != DType::F32 => GemmKind::F32Out,
+        _ => GemmKind::Exact,
+    };
+    let tile_rows = if kind == GemmKind::F32Out {
+        tile_rows.min((dequant_tile_bytes() / (rows * 4)).max(1))
+    } else {
+        tile_rows
+    };
+    let cvt = if kind == GemmKind::F32Out {
+        let dt_code = dtype_code(dtype)?;
+        let key = pack_key(4, dt_code, 0, 0, 0, 0, 0);
+        Some(cached_func(dev, key, || {
+            let (osfx, octype) = elem_ctype(dtype)?;
+            let name = format!("w8a16_cvt2d_f32_{osfx}");
+            let inst = format!("W8A16_CVT2D_KERNEL({name}, {octype})");
+            Ok((name, inst))
+        })?)
+    } else {
+        None
+    };
+    let tile_bytes = tile_rows * k * dtype.size_in_bytes();
+    let stream = dev.cuda_stream();
+    macro_rules! run {
+        ($s:expr, $t:ty) => {{
+            let xv = $s.slice(x_off..x_off + rows * k);
+            let mut out = unsafe { dev.alloc::<$t>(rows * n)? };
+            let mut ws = dev.workspaces();
+            let tile_ptr = ws.ensure(dev, "w8a16_dq_tile", tile_bytes)?;
+            let mut n0 = 0usize;
+            while n0 < n {
+                let tn = tile_rows.min(n - n0);
+                fill_tile(n0, tn, tile_ptr)?;
+                if let Some(cvt) = &cvt {
+                    let acc_ptr = ws.ensure(dev, "w8a16_gemm_f32_acc", rows * tn * 4)?;
+                    let tile_ptr = ws.ensure(dev, "w8a16_dq_tile", tile_bytes)?;
+                    let (b, _gb) = xv.device_ptr(&stream);
+                    unsafe { gemm_ex(dev, dtype, kind, tn, rows, k, tile_ptr, b, acc_ptr, tn) }?;
+                    let mut dst = out.slice_mut(n0..);
+                    let (rows_i, tn_i, ld) = (rows as i32, tn as i32, n as i64);
+                    let lc = LaunchConfig {
+                        grid_dim: (grid_1d(rows * tn, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut b = stream.launch_builder(cvt);
+                    b.arg(&acc_ptr)
+                        .arg(&mut dst)
+                        .arg(&rows_i)
+                        .arg(&tn_i)
+                        .arg(&ld);
+                    unsafe { b.launch(lc) }.w()?;
+                } else {
+                    let (b, _gb) = xv.device_ptr(&stream);
+                    let (c, _gc) = out.device_ptr_mut(&stream);
+                    let c = c + (n0 * std::mem::size_of::<$t>()) as u64;
+                    unsafe { gemm_ex(dev, dtype, kind, tn, rows, k, tile_ptr, b, c, n) }?;
+                }
+                n0 += tn;
+            }
+            drop(ws);
+            Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+        }};
+    }
+    match &x.slice {
+        CudaStorageSlice::F32(s) => run!(s, f32),
+        CudaStorageSlice::F16(s) => run!(s, half::f16),
+        CudaStorageSlice::BF16(s) => run!(s, half::bf16),
+        _ => bail!("w8a16 gemm_tiles_ws: unsupported input dtype {dtype:?}"),
+    }
+}
+
+/// `y = x · Wᵀ` in `F32` for `F16` / `BF16` input `x [rows × k]` and weight tiles
+/// `tile(row0, nrows)` produced in the same 16-bit dtype as `x`, using `CUBLAS_COMPUTE_32F`
+/// Tensor Core GEMM (`GemmKind::F32Out`) with `exact_blas()` (no reduced-precision split-k).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_tiles_f32_out(
+    dev: &CudaDevice,
+    x: &CudaStorage,
+    x_off: usize,
+    rows: usize,
+    n: usize,
+    k: usize,
+    tile_rows: usize,
+    mut tile: impl FnMut(usize, usize) -> Result<CudaStorage>,
+) -> Result<CudaStorage> {
+    use crate::backend::BackendStorage;
+    use cudarc::driver::{DevicePtr, DevicePtrMut};
+    let dtype = x.dtype();
+    if !matches!(dtype, DType::F16 | DType::BF16) {
+        bail!("w8a16 gemm_tiles_f32_out: expected F16/BF16 input, got {dtype:?}");
+    }
+    if rows == 0 || n == 0 || k == 0 || tile_rows == 0 {
+        bail!("w8a16 gemm_tiles_f32_out: empty problem rows={rows} n={n} k={k} tile={tile_rows}");
+    }
+    let max = i32::MAX as usize;
+    if rows > max || n > max || k > max {
+        bail!("w8a16 gemm_tiles_f32_out: shape rows={rows} n={n} k={k} too large");
+    }
+    let stream = dev.cuda_stream();
+    macro_rules! run_tc {
+        ($s:expr, $variant:ident) => {{
+            let xv = $s.slice(x_off..x_off + rows * k);
+            let mut out = unsafe { dev.alloc::<f32>(rows * n)? };
+            let mut n0 = 0usize;
+            while n0 < n {
+                let tn = tile_rows.min(n - n0);
+                let w = tile(n0, tn)?;
+                let CudaStorageSlice::$variant(wv) = &w.slice else {
+                    bail!(
+                        "w8a16 gemm_tiles_f32_out: weight tile is {:?}, expected {dtype:?}",
+                        w.dtype()
+                    )
+                };
+                if wv.len() < tn * k {
+                    bail!(
+                        "w8a16 gemm_tiles_f32_out: weight tile has {} values, expected {}",
+                        wv.len(),
+                        tn * k
+                    )
+                }
+                {
+                    let (a, _ga) = wv.device_ptr(&stream);
+                    let (b, _gb) = xv.device_ptr(&stream);
+                    let (c, _gc) = out.device_ptr_mut(&stream);
+                    let c = c + (n0 * std::mem::size_of::<f32>()) as u64;
+                    unsafe { gemm_ex(dev, dtype, GemmKind::F32Out, tn, rows, k, a, b, c, n) }?;
+                }
+                drop(w);
+                n0 += tn;
+            }
+            Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+        }};
+    }
+    match &x.slice {
+        CudaStorageSlice::F16(s) => run_tc!(s, F16),
+        CudaStorageSlice::BF16(s) => run_tc!(s, BF16),
+        _ => unreachable!(),
+    }
 }
 
 /// `y = x · Wᵀ` for the `rows × k` contiguous input `x` starting at element `x_off` and an
@@ -786,7 +1053,7 @@ unsafe fn gemm_ex(
     };
     let (tn_i, rows_i, k_i) = (tn as i32, rows as i32, k as i32);
     let exact_handle_guard;
-    let blas_handle = if kind == GemmKind::Exact && dtype != DType::F32 {
+    let blas_handle = if matches!(kind, GemmKind::Exact | GemmKind::F32Out) && dtype != DType::F32 {
         exact_handle_guard = dev.exact_blas()?;
         *exact_handle_guard.handle()
     } else {
@@ -917,6 +1184,19 @@ pub fn lm_stage1_quant_func(
     })
 }
 
+/// Returns `(warps_per_row, rows_per_block)` for NVFP4 (`k/16` tasks) or NVFP8 (`k/8` tasks).
+pub fn nvfp_mv_config(is_fp4: bool, k: usize) -> (usize, usize) {
+    let tasks = if is_fp4 { k / 16 } else { k / 8 };
+    let wpr = if tasks >= 512 {
+        4
+    } else if tasks >= 256 {
+        2
+    } else {
+        1
+    };
+    (wpr, 4 / wpr)
+}
+
 /// Planar NVFP4 / NVFP8 exact matvec (`M <= 8`) on CUDA via `kernels/w8a16_impl.h`.
 #[allow(clippy::too_many_arguments)]
 pub fn nvfp_mv(
@@ -938,22 +1218,36 @@ pub fn nvfp_mv(
     }
     let dt_code = dtype_code(x.dtype())?;
     let max_m = if rows == 1 { 1 } else { 8 };
-    let key = pack_key(7, u8::from(is_fp4), dt_code, max_m as u8, 0, 0, 0);
+    let (wpr, rpb) = nvfp_mv_config(is_fp4, k);
+    let key = pack_key(
+        7,
+        u8::from(is_fp4),
+        dt_code,
+        max_m as u8,
+        wpr as u8,
+        rpb as u8,
+        0,
+    );
     let f = cached_func(dev, key, || {
         let (xs, xc) = elem_ctype(x.dtype())?;
+        let w_sfx = if wpr == 1 {
+            String::new()
+        } else {
+            format!("_w{wpr}")
+        };
         if is_fp4 {
-            let name = format!("w8a16_nvfp4_mv{max_m}_{xs}");
-            let inst = format!("W8A16_NVFP4_MV_KERNEL({name}, {xc}, {max_m})");
+            let name = format!("w8a16_nvfp4_mv{max_m}_{xs}{w_sfx}");
+            let inst = format!("W8A16_NVFP4_MV_WPR_KERNEL({name}, {xc}, {max_m}, {wpr}, {rpb})");
             Ok((name, inst))
         } else {
-            let name = format!("w8a16_nvfp8_mv{max_m}_{xs}");
-            let inst = format!("W8A16_NVFP8_MV_KERNEL({name}, {xc}, {max_m})");
+            let name = format!("w8a16_nvfp8_mv{max_m}_{xs}{w_sfx}");
+            let inst = format!("W8A16_NVFP8_MV_WPR_KERNEL({name}, {xc}, {max_m}, {wpr}, {rpb})");
             Ok((name, inst))
         }
     })?;
     let lc = LaunchConfig {
-        grid_dim: (n.div_ceil(4) as u32, 1, 1),
-        block_dim: (32, 4, 1),
+        grid_dim: (n.div_ceil(rpb) as u32, 1, 1),
+        block_dim: (32, wpr as u32, rpb as u32),
         shared_mem_bytes: 0,
     };
     let (k_i, n_i, rows_i) = (k as i32, n as i32, rows as i32);
@@ -988,10 +1282,166 @@ pub fn nvfp_mv(
     }
 }
 
-/// Planar NVFP4 / NVFP8 exact row-range dequantization (`row0..row0 + nrows`) on CUDA via
-/// `kernels/w8a16_impl.h`. Used both by full `nvfp_dq` and 32 MiB tiled prefill (`Q1-O03`).
+/// On-chip fused NVFP4 / NVFP8 tile16 GEMM (`8 < rows <= 16`, `BM = 16`, `BN = 4/block`) on CUDA.
+/// Accumulates in exact F32 registers with single rounding on store and zero 32 MiB HBM staging.
 #[allow(clippy::too_many_arguments)]
-pub fn nvfp_dq_rows(
+pub fn nvfp_tile16(
+    dev: &CudaDevice,
+    data: &CudaSlice<u8>,
+    bscale_off: usize,
+    rscale_off: usize,
+    is_fp4: bool,
+    k: usize,
+    n: usize,
+    x: &CudaStorage,
+    x_off: usize,
+    rows: usize,
+) -> Result<CudaStorage> {
+    use crate::backend::BackendStorage;
+    use cudarc::driver::DevicePtr;
+    if rows == 0 || rows > TILE16_MAX_ROWS {
+        bail!("w8a16 nvfp_tile16: {rows} rows (expected 1..={TILE16_MAX_ROWS})")
+    }
+    let dt_code = dtype_code(x.dtype())?;
+    let key = pack_key(11, u8::from(is_fp4), dt_code, 0, 0, 0, 0);
+    let f = cached_func(dev, key, || {
+        let (xs, xc) = elem_ctype(x.dtype())?;
+        if is_fp4 {
+            let name = format!("w8a16_nvfp4_tile16_{xs}");
+            let inst = format!("W8A16_NVFP4_TILE16_KERNEL({name}, {xc})");
+            Ok((name, inst))
+        } else {
+            let name = format!("w8a16_nvfp8_tile16_{xs}");
+            let inst = format!("W8A16_NVFP8_TILE16_KERNEL({name}, {xc})");
+            Ok((name, inst))
+        }
+    })?;
+    let lc = LaunchConfig {
+        grid_dim: (n.div_ceil(4) as u32, rows.div_ceil(16) as u32, 1),
+        block_dim: (32, 4, 1),
+        shared_mem_bytes: 0,
+    };
+    let (k_i, n_i, rows_i) = (k as i32, n as i32, rows as i32);
+    let stream = dev.cuda_stream();
+    let (base_p, _g_w) = data.device_ptr(&stream);
+    let bs_p = base_p + bscale_off as u64;
+    let rs_p = base_p + rscale_off as u64;
+    macro_rules! launch {
+        ($s:expr, $t:ty) => {{
+            let xv = $s.slice(x_off..x_off + rows * k);
+            let mut out = unsafe { dev.alloc::<$t>(rows * n)? };
+            let mut b = stream.launch_builder(&f);
+            if is_fp4 {
+                b.arg(&base_p).arg(&bs_p).arg(&rs_p);
+            } else {
+                b.arg(&base_p).arg(&rs_p);
+            }
+            b.arg(&xv)
+                .arg(&mut out)
+                .arg(&k_i)
+                .arg(&n_i)
+                .arg(&rows_i);
+            unsafe { b.launch(lc) }.w()?;
+            Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+        }};
+    }
+    match &x.slice {
+        CudaStorageSlice::F32(s) => launch!(s, f32),
+        CudaStorageSlice::F16(s) => launch!(s, half::f16),
+        CudaStorageSlice::BF16(s) => launch!(s, half::bf16),
+        _ => bail!("w8a16 nvfp_tile16: unsupported input dtype {:?}", x.dtype()),
+    }
+}
+
+/// Fused single-rounding NVFP4 / NVFP8 dual-projection SwiGLU (`rows <= 8`) on CUDA.
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp_gate_up_silu_mv(
+    dev: &CudaDevice,
+    data_g: &CudaSlice<u8>,
+    bs_off_g: usize,
+    rs_off_g: usize,
+    data_u: &CudaSlice<u8>,
+    bs_off_u: usize,
+    rs_off_u: usize,
+    is_fp4: bool,
+    k: usize,
+    n: usize,
+    x: &CudaStorage,
+    x_off: usize,
+    rows: usize,
+) -> Result<CudaStorage> {
+    use crate::backend::BackendStorage;
+    use cudarc::driver::DevicePtr;
+    if rows == 0 || rows > MV_MAX_ROWS {
+        bail!("w8a16 nvfp_gate_up_silu_mv: {rows} rows (expected 1..={MV_MAX_ROWS})")
+    }
+    let dt_code = dtype_code(x.dtype())?;
+    let max_m = if rows == 1 { 1 } else { 8 };
+    let key = pack_key(12, u8::from(is_fp4), dt_code, max_m as u8, 0, 0, 0);
+    let f = cached_func(dev, key, || {
+        let (xs, xc) = elem_ctype(x.dtype())?;
+        if is_fp4 {
+            let name = format!("w8a16_nvfp4_gus{max_m}_{xs}");
+            let inst = format!("W8A16_NVFP4_GUS_KERNEL({name}, {xc}, {max_m})");
+            Ok((name, inst))
+        } else {
+            let name = format!("w8a16_nvfp8_gus{max_m}_{xs}");
+            let inst = format!("W8A16_NVFP8_GUS_KERNEL({name}, {xc}, {max_m})");
+            Ok((name, inst))
+        }
+    })?;
+    let lc = LaunchConfig {
+        grid_dim: (n.div_ceil(4) as u32, 1, 1),
+        block_dim: (32, 4, 1),
+        shared_mem_bytes: 0,
+    };
+    let (k_i, n_i, rows_i) = (k as i32, n as i32, rows as i32);
+    let stream = dev.cuda_stream();
+    let (gp, _gg) = data_g.device_ptr(&stream);
+    let (up, _gu) = data_u.device_ptr(&stream);
+    let bsg_p = gp + bs_off_g as u64;
+    let rsg_p = gp + rs_off_g as u64;
+    let bsu_p = up + bs_off_u as u64;
+    let rsu_p = up + rs_off_u as u64;
+    macro_rules! launch {
+        ($s:expr, $t:ty) => {{
+            let xv = $s.slice(x_off..x_off + rows * k);
+            let mut out = unsafe { dev.alloc::<$t>(rows * n)? };
+            let mut b = stream.launch_builder(&f);
+            if is_fp4 {
+                b.arg(&gp)
+                    .arg(&bsg_p)
+                    .arg(&rsg_p)
+                    .arg(&up)
+                    .arg(&bsu_p)
+                    .arg(&rsu_p);
+            } else {
+                b.arg(&gp).arg(&rsg_p).arg(&up).arg(&rsu_p);
+            }
+            b.arg(&xv)
+                .arg(&mut out)
+                .arg(&k_i)
+                .arg(&n_i)
+                .arg(&rows_i);
+            unsafe { b.launch(lc) }.w()?;
+            Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+        }};
+    }
+    match &x.slice {
+        CudaStorageSlice::F32(s) => launch!(s, f32),
+        CudaStorageSlice::F16(s) => launch!(s, half::f16),
+        CudaStorageSlice::BF16(s) => launch!(s, half::bf16),
+        _ => bail!(
+            "w8a16 nvfp_gate_up_silu_mv: unsupported input dtype {:?}",
+            x.dtype()
+        ),
+    }
+}
+
+/// Dequantizes NVFP4 / NVFP8 row range `[row0..row0 + nrows)` into a pre-allocated device pointer
+/// (typically inside `dev.workspaces()`), eliminating per-tile `dev.alloc` overhead.
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp_dq_rows_into_ptr(
     dev: &CudaDevice,
     data: &CudaSlice<u8>,
     bscale_off: usize,
@@ -1001,8 +1451,12 @@ pub fn nvfp_dq_rows(
     row0: usize,
     nrows: usize,
     out_dtype: DType,
-) -> Result<CudaStorage> {
+    out_ptr: u64,
+) -> Result<()> {
     use cudarc::driver::DevicePtr;
+    if nrows == 0 || k == 0 {
+        return Ok(());
+    }
     let dt_code = dtype_code(out_dtype)?;
     let total_work = if is_fp4 {
         nrows * (k / 16)
@@ -1037,18 +1491,50 @@ pub fn nvfp_dq_rows(
     };
     let bs_p = base_p + (bscale_off + row0 * (k / 16)) as u64;
     let rs_p = base_p + (rscale_off + row0 * 4) as u64;
+    let mut b = stream.launch_builder(&f);
+    if is_fp4 {
+        b.arg(&q_p).arg(&bs_p).arg(&rs_p);
+    } else {
+        b.arg(&q_p).arg(&rs_p);
+    }
+    b.arg(&out_ptr).arg(&k_i).arg(&n_i);
+    unsafe { b.launch(lc) }.w()?;
+    Ok(())
+}
+
+/// Planar NVFP4 / NVFP8 exact row-range dequantization (`row0..row0 + nrows`) on CUDA via
+/// `kernels/w8a16_impl.h`.
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp_dq_rows(
+    dev: &CudaDevice,
+    data: &CudaSlice<u8>,
+    bscale_off: usize,
+    rscale_off: usize,
+    is_fp4: bool,
+    k: usize,
+    row0: usize,
+    nrows: usize,
+    out_dtype: DType,
+) -> Result<CudaStorage> {
+    use cudarc::driver::DevicePtrMut;
+    let stream = dev.cuda_stream();
     macro_rules! launch {
         ($t:ty) => {{
             let mut out = unsafe { dev.alloc::<$t>((nrows * k).max(1))? };
             if nrows > 0 && k > 0 {
-                let mut b = stream.launch_builder(&f);
-                if is_fp4 {
-                    b.arg(&q_p).arg(&bs_p).arg(&rs_p);
-                } else {
-                    b.arg(&q_p).arg(&rs_p);
-                }
-                b.arg(&mut out).arg(&k_i).arg(&n_i);
-                unsafe { b.launch(lc) }.w()?;
+                let (out_ptr, _go) = out.device_ptr_mut(&stream);
+                nvfp_dq_rows_into_ptr(
+                    dev,
+                    data,
+                    bscale_off,
+                    rscale_off,
+                    is_fp4,
+                    k,
+                    row0,
+                    nrows,
+                    out_dtype,
+                    out_ptr,
+                )?;
             }
             Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
         }};

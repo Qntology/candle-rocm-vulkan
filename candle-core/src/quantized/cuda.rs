@@ -922,15 +922,29 @@ impl QCudaStorage {
             cast = x.to_dtype(x_l, compute)?;
             (&cast, 0)
         };
-        // Weight types without a direct kernel can only be dequantized as a whole.
-        let tile_rows = if w8a16::dq_supported(self.dtype) {
-            w8a16::dequant_tile_rows(k, compute).min(n)
+        // Weight types without a direct block kernel can only be dequantized as a whole.
+        let out = if w8a16::mv_supported(self.dtype) {
+            let tile_rows = w8a16::dequant_tile_rows(k, compute).min(n);
+            let bs = self.dtype.block_size();
+            let tsz = self.dtype.type_size();
+            w8a16::gemm_tiles_ws(&self.device, xc, xoff, rows, n, k, tile_rows, |r0, nr, dst_ptr| {
+                let elem_off = r0 * k;
+                let elem_cnt = nr * k;
+                let byte_off = elem_off / bs * tsz;
+                let byte_len = elem_cnt.div_ceil(bs) * tsz;
+                let view = self.data.inner.slice(byte_off..byte_off + byte_len);
+                w8a16::dequantize_blocks_into_ptr(&self.device, &view, self.dtype, elem_cnt, compute, dst_ptr)
+            })?
         } else {
-            n
+            let tile_rows = if w8a16::dq_supported(self.dtype) {
+                w8a16::dequant_tile_rows(k, compute).min(n)
+            } else {
+                n
+            };
+            w8a16::gemm_tiles(&self.device, xc, xoff, rows, n, k, tile_rows, |r0, nr| {
+                self.dequantize_range_to(r0 * k, nr * k, compute)
+            })?
         };
-        let out = w8a16::gemm_tiles(&self.device, xc, xoff, rows, n, k, tile_rows, |r0, nr| {
-            self.dequantize_range_to(r0 * k, nr * k, compute)
-        })?;
         let out = if compute == in_dtype {
             out
         } else {

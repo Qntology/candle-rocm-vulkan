@@ -19,6 +19,7 @@ const KERNELS: &[&str] = &[
     "sort",
     "vis_ops",
     "nlp_nms_ops",
+    "bonsai",
 ];
 
 /// Kernels behind Cargo features: (file stem, `CARGO_FEATURE_*` variable). A disabled one is
@@ -42,6 +43,7 @@ const HEADERS: &[&str] = &[
     "w8a16_impl.h",
     "vis_ops_impl.h",
     "nlp_nms_ops_impl.h",
+    "bonsai_impl.h",
 ];
 
 /// Targets used when no GPU is detected, per ROCm track (see `hip-sys/build.rs`).

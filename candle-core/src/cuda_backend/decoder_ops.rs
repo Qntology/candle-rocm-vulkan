@@ -24,6 +24,15 @@ impl CudaDevice {
     }
 }
 
+fn dtype_suffix(dtype: DType) -> Result<&'static str> {
+    match dtype {
+        DType::F32 => Ok("f32"),
+        DType::F16 => Ok("f16"),
+        DType::BF16 => Ok("bf16"),
+        d => bail!("decoder_ops: unsupported dtype {d:?} on the CUDA backend"),
+    }
+}
+
 fn res_rmsnorm_name(dtype: DType) -> Result<&'static str> {
     match dtype {
         DType::F32 => Ok("res_rmsnorm_f32"),
@@ -124,6 +133,7 @@ impl CudaStorage {
     ) -> Result<(Option<Self>, Self)> {
         use crate::backend::BackendStorage;
         let dtype = self.dtype();
+        let sfx = dtype_suffix(dtype)?;
         let _ = res_rmsnorm_name(dtype)?; // dtype check; the kernel name below also picks the multi-row variant
         let dev = &self.device;
         let mut r_slice = if write_residual {
@@ -215,6 +225,7 @@ impl CudaStorage {
     ) -> Result<Self> {
         use crate::backend::BackendStorage;
         let dtype = self.dtype();
+        let sfx = dtype_suffix(dtype)?;
         let _ = res_rmsnorm_name(dtype)?; // dtype check; the kernel name below also picks the multi-row variant
         let dev = self.device.clone();
         let mut y_slice = alloc(&dev, dtype, rows * d)?;
@@ -682,6 +693,64 @@ impl CudaStorage {
         }
         Ok(CudaStorage {
             slice: q_out,
+            device: dev.clone(),
+        })
+    }
+
+    /// Numerically stable 2-pass shifted centered-variance LayerNorm (`F32` / `F16` / `BF16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm_2p(
+        &self,
+        x_off: usize,
+        alpha: &Self,
+        a_off: usize,
+        beta: &Self,
+        b_off: usize,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<Self> {
+        use crate::backend::BackendStorage;
+        let dtype = self.dtype();
+        let sfx = dtype_suffix(dtype)?;
+        if alpha.dtype() != dtype || beta.dtype() != dtype {
+            bail!(
+                "layernorm_2p: dtype mismatch src={:?} alpha={:?} beta={:?}",
+                dtype,
+                alpha.dtype(),
+                beta.dtype()
+            );
+        }
+        let dev = &self.device;
+        let el = rows.saturating_mul(d);
+        let mut y_slice = alloc(dev, dtype, el)?;
+        if rows > 0 && d > 0 {
+            let func = dev.decoder_op_func(&format!("layernorm_2p_{sfx}"))?;
+            let stream = dev.cuda_stream();
+            let (x_p, _g0) = dptr(self, x_off, &stream)?;
+            let (a_p, _g1) = dptr(alpha, a_off, &stream)?;
+            let (b_p, _g2) = dptr(beta, b_off, &stream)?;
+            let (y_p, _g3) = dptr_mut(&mut y_slice, 0, &stream)?;
+            let rows32 = rows as u32;
+            let d32 = d as u32;
+            let mut bld = func.builder();
+            bld.arg(&x_p)
+                .arg(&a_p)
+                .arg(&b_p)
+                .arg(&y_p)
+                .arg(&rows32)
+                .arg(&d32)
+                .arg(&eps);
+            let cfg = LaunchConfig {
+                grid_dim: (rows32, 1, 1),
+                block_dim: (DEC_NT, 1, 1),
+                shared_mem_bytes: dop::res_rmsnorm_smem_bytes(),
+            };
+            // SAFETY: arguments match layernorm_2p_{sfx}.
+            unsafe { bld.launch(cfg) }.w()?;
+        }
+        Ok(CudaStorage {
+            slice: y_slice,
             device: dev.clone(),
         })
     }

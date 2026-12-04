@@ -30,6 +30,8 @@ pub enum Module {
     VisOps,
     /// Stanza synthetic distillation NLP-NMS kernels (`nlp_nms_ops.hip`).
     NlpNmsOps,
+    /// Ternary Bonsai Q2_0_G128 + signed Block-128 FWHT (`bonsai.hip`).
+    Bonsai,
 }
 
 pub const UNARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/unary.co"));
@@ -51,6 +53,7 @@ pub const W8A16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/w8a16.co"));
 pub const SORT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sort.co"));
 pub const VIS_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vis_ops.co"));
 pub const NLP_NMS_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nlp_nms_ops.co"));
+pub const BONSAI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bonsai.co"));
 
 /// GPU architectures the embedded code objects were built for.
 pub const COMPILED_ARCHS: &str = env!("CANDLE_ROCM_ARCHS");
@@ -69,7 +72,7 @@ pub fn compiled_for(arch: &str) -> bool {
 }
 
 impl Module {
-    pub const ALL: [Module; 19] = [
+    pub const ALL: [Module; 20] = [
         Module::Unary,
         Module::Binary,
         Module::Cast,
@@ -89,6 +92,7 @@ impl Module {
         Module::Sort,
         Module::VisOps,
         Module::NlpNmsOps,
+        Module::Bonsai,
     ];
 
     pub fn index(self) -> usize {
@@ -116,6 +120,7 @@ impl Module {
             Module::Sort => "sort",
             Module::VisOps => "vis_ops",
             Module::NlpNmsOps => "nlp_nms_ops",
+            Module::Bonsai => "bonsai",
         }
     }
 
@@ -140,6 +145,7 @@ impl Module {
             Module::Sort => SORT,
             Module::VisOps => VIS_OPS,
             Module::NlpNmsOps => NLP_NMS_OPS,
+            Module::Bonsai => BONSAI,
         }
     }
 }

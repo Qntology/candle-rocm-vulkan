@@ -405,6 +405,12 @@ impl Device {
         }
     }
 
+    /// NVIDIA GPU architecture generation if this is a CUDA device, otherwise `None`.
+    pub fn nvidia_gen(&self) -> Option<crate::accel::NvidiaGen> {
+        self.cuda_compute_capability()
+            .map(|(maj, min)| crate::accel::NvidiaGen::from_cc(maj as u32, min as u32))
+    }
+
     pub fn is_metal(&self) -> bool {
         matches!(self, Self::Metal(_))
     }
