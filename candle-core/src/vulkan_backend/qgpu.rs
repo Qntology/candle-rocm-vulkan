@@ -137,7 +137,7 @@ pub(crate) fn heap_budgets(
     let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
     unsafe {
-        ctx.instance
+        ctx.instance()
             .get_physical_device_memory_properties2(ctx.physical, &mut props2)
     };
     let budget = b.heap_budget;
@@ -828,6 +828,201 @@ void main() {
 }
 "#;
 
+const GLSL_Q8_GEMM_128: &str = r#"#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer WQ { uint wq[]; };
+layout(set = 0, binding = 2) readonly buffer WD { float wd[]; };
+layout(set = 0, binding = 3) buffer Y { vec4 y4[]; };
+layout(push_constant, std430) uniform PC {
+    uint m; uint n; uint k; uint nb;
+    uint x_off; uint ldx; uint y_off; uint ldy; uint c0;
+} pc;
+shared float As[2064];
+shared float Bs[2064];
+void store_row4(uint gr, uint col, vec4 v) {
+    if (gr < pc.m && col + 3u < pc.n) {
+        y4[(pc.y_off >> 2u) + gr * (pc.ldy >> 2u) + (col >> 2u)] = v;
+    }
+}
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row_base = gl_WorkGroupID.y * 128u;
+    uint col_base = pc.c0 + gl_WorkGroupID.x * 128u;
+    uint rc0 = tid >> 2u;
+    uint rc1 = rc0 + 64u;
+    uint k4 = tid & 3u;
+    uint gr0 = row_base + rc0;
+    uint gr1 = row_base + rc1;
+    uint x_off4 = pc.x_off >> 2u;
+    uint ldx4 = pc.ldx >> 2u;
+    uint wr = tid >> 1u;
+    uint part = tid & 1u;
+    uint gc = col_base + wr;
+    uint kq = part * 8u;
+    vec4 c00 = vec4(0.0); vec4 c01 = vec4(0.0);
+    vec4 c10 = vec4(0.0); vec4 c11 = vec4(0.0);
+    vec4 c20 = vec4(0.0); vec4 c21 = vec4(0.0);
+    vec4 c30 = vec4(0.0); vec4 c31 = vec4(0.0);
+    vec4 c40 = vec4(0.0); vec4 c41 = vec4(0.0);
+    vec4 c50 = vec4(0.0); vec4 c51 = vec4(0.0);
+    vec4 c60 = vec4(0.0); vec4 c61 = vec4(0.0);
+    vec4 c70 = vec4(0.0); vec4 c71 = vec4(0.0);
+    for (uint kb = 0u; kb < pc.nb; kb++) {
+        float d = (gc < pc.n) ? wd[gc * pc.nb + kb] : 0.0;
+        uint wbase = (gc * pc.nb + kb) * 8u;
+        for (uint half_i = 0u; half_i < 2u; half_i++) {
+            uint gk4 = kb * 8u + half_i * 4u + k4;
+            vec4 a0 = (gr0 < pc.m) ? x4[x_off4 + gr0 * ldx4 + gk4] : vec4(0.0);
+            vec4 a1 = (gr1 < pc.m) ? x4[x_off4 + gr1 * ldx4 + gk4] : vec4(0.0);
+            uint kk0 = k4 * 4u;
+            As[kk0 * 129u + rc0] = a0.x;
+            As[(kk0 + 1u) * 129u + rc0] = a0.y;
+            As[(kk0 + 2u) * 129u + rc0] = a0.z;
+            As[(kk0 + 3u) * 129u + rc0] = a0.w;
+            As[kk0 * 129u + rc1] = a1.x;
+            As[(kk0 + 1u) * 129u + rc1] = a1.y;
+            As[(kk0 + 2u) * 129u + rc1] = a1.z;
+            As[(kk0 + 3u) * 129u + rc1] = a1.w;
+            if (gc < pc.n) {
+                uint q0 = wq[wbase + half_i * 4u + part * 2u];
+                uint q1 = wq[wbase + half_i * 4u + part * 2u + 1u];
+                Bs[(kq + 0u) * 129u + wr] = d * float(int(q0 << 24u) >> 24u);
+                Bs[(kq + 1u) * 129u + wr] = d * float(int(q0 << 16u) >> 24u);
+                Bs[(kq + 2u) * 129u + wr] = d * float(int(q0 << 8u) >> 24u);
+                Bs[(kq + 3u) * 129u + wr] = d * float(int(q0) >> 24u);
+                Bs[(kq + 4u) * 129u + wr] = d * float(int(q1 << 24u) >> 24u);
+                Bs[(kq + 5u) * 129u + wr] = d * float(int(q1 << 16u) >> 24u);
+                Bs[(kq + 6u) * 129u + wr] = d * float(int(q1 << 8u) >> 24u);
+                Bs[(kq + 7u) * 129u + wr] = d * float(int(q1) >> 24u);
+            } else {
+                for (uint j = 0u; j < 8u; j++) {
+                    Bs[(kq + j) * 129u + wr] = 0.0;
+                }
+            }
+            barrier();
+            for (uint kk = 0u; kk < 16u; kk++) {
+                uint ao = kk * 129u + ty * 8u;
+                uint bo = kk * 129u + tx * 8u;
+                vec4 b0v = vec4(Bs[bo], Bs[bo + 1u], Bs[bo + 2u], Bs[bo + 3u]);
+                vec4 b1v = vec4(Bs[bo + 4u], Bs[bo + 5u], Bs[bo + 6u], Bs[bo + 7u]);
+                float av0 = As[ao]; float av1 = As[ao + 1u]; float av2 = As[ao + 2u]; float av3 = As[ao + 3u];
+                float av4 = As[ao + 4u]; float av5 = As[ao + 5u]; float av6 = As[ao + 6u]; float av7 = As[ao + 7u];
+                c00 += av0 * b0v; c01 += av0 * b1v;
+                c10 += av1 * b0v; c11 += av1 * b1v;
+                c20 += av2 * b0v; c21 += av2 * b1v;
+                c30 += av3 * b0v; c31 += av3 * b1v;
+                c40 += av4 * b0v; c41 += av4 * b1v;
+                c50 += av5 * b0v; c51 += av5 * b1v;
+                c60 += av6 * b0v; c61 += av6 * b1v;
+                c70 += av7 * b0v; c71 += av7 * b1v;
+            }
+            barrier();
+        }
+    }
+    uint wg_r = row_base + ty * 8u;
+    uint wg_c = col_base + tx * 8u;
+    store_row4(wg_r, wg_c, c00); store_row4(wg_r, wg_c + 4u, c01);
+    store_row4(wg_r + 1u, wg_c, c10); store_row4(wg_r + 1u, wg_c + 4u, c11);
+    store_row4(wg_r + 2u, wg_c, c20); store_row4(wg_r + 2u, wg_c + 4u, c21);
+    store_row4(wg_r + 3u, wg_c, c30); store_row4(wg_r + 3u, wg_c + 4u, c31);
+    store_row4(wg_r + 4u, wg_c, c40); store_row4(wg_r + 4u, wg_c + 4u, c41);
+    store_row4(wg_r + 5u, wg_c, c50); store_row4(wg_r + 5u, wg_c + 4u, c51);
+    store_row4(wg_r + 6u, wg_c, c60); store_row4(wg_r + 6u, wg_c + 4u, c61);
+    store_row4(wg_r + 7u, wg_c, c70); store_row4(wg_r + 7u, wg_c + 4u, c71);
+}
+"#;
+
+const GLSL_Q8_GEMM_M32: &str = r#"#version 450
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer WQ { uint wq[]; };
+layout(set = 0, binding = 2) readonly buffer WD { float wd[]; };
+layout(set = 0, binding = 3) buffer Y { float y[]; };
+layout(push_constant, std430) uniform PC {
+    uint m; uint n; uint k; uint nb;
+    uint x_off; uint ldx; uint y_off; uint ldy; uint c0;
+} pc;
+shared float As[1056];
+shared float Bs[2080];
+void store_row(uint gr, uint col, vec4 v) {
+    if (gr >= pc.m) {
+        return;
+    }
+    uint o = pc.y_off + gr * pc.ldy;
+    if (col < pc.n) { y[o + col] = v.x; }
+    if (col + 1u < pc.n) { y[o + col + 1u] = v.y; }
+    if (col + 2u < pc.n) { y[o + col + 2u] = v.z; }
+    if (col + 3u < pc.n) { y[o + col + 3u] = v.w; }
+}
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row_base = gl_WorkGroupID.y * 32u;
+    uint col_base = pc.c0 + gl_WorkGroupID.x * 64u;
+    vec4 c0 = vec4(0.0);
+    vec4 c1 = vec4(0.0);
+    vec4 c2 = vec4(0.0);
+    vec4 c3 = vec4(0.0);
+    uint wr = tid >> 1u;
+    uint half_p = tid & 1u;
+    uint gc = col_base + wr;
+    uint kq0 = half_p * 16u;
+    for (uint kb = 0u; kb < pc.nb; kb++) {
+        for (uint l = 0u; l < 8u; l++) {
+            uint e = tid + l * 128u;
+            uint kk = e & 31u;
+            uint rr = e >> 5u;
+            uint gr = row_base + rr;
+            float av = (gr < pc.m) ? x[pc.x_off + gr * pc.ldx + kb * 32u + kk] : 0.0;
+            As[kk * 33u + rr] = av;
+        }
+        if (gc < pc.n) {
+            uint blk = gc * pc.nb + kb;
+            float d = wd[blk];
+            uint qbase = blk * 8u + half_p * 4u;
+            for (uint c = 0u; c < 2u; c++) {
+                uint kq = kq0 + c * 8u;
+                uint q0 = wq[qbase + c * 2u];
+                uint q1 = wq[qbase + c * 2u + 1u];
+                Bs[(kq + 0u) * 65u + wr] = d * float(int(q0 << 24u) >> 24u);
+                Bs[(kq + 1u) * 65u + wr] = d * float(int(q0 << 16u) >> 24u);
+                Bs[(kq + 2u) * 65u + wr] = d * float(int(q0 << 8u) >> 24u);
+                Bs[(kq + 3u) * 65u + wr] = d * float(int(q0) >> 24u);
+                Bs[(kq + 4u) * 65u + wr] = d * float(int(q1 << 24u) >> 24u);
+                Bs[(kq + 5u) * 65u + wr] = d * float(int(q1 << 16u) >> 24u);
+                Bs[(kq + 6u) * 65u + wr] = d * float(int(q1 << 8u) >> 24u);
+                Bs[(kq + 7u) * 65u + wr] = d * float(int(q1) >> 24u);
+            }
+        } else {
+            for (uint j = 0u; j < 16u; j++) {
+                Bs[(kq0 + j) * 65u + wr] = 0.0;
+            }
+        }
+        barrier();
+        for (uint kk = 0u; kk < 32u; kk++) {
+            uint ao = kk * 33u + ty * 4u;
+            uint bo = kk * 65u + tx * 4u;
+            vec4 bvec = vec4(Bs[bo], Bs[bo + 1u], Bs[bo + 2u], Bs[bo + 3u]);
+            c0 += As[ao] * bvec;
+            c1 += As[ao + 1u] * bvec;
+            c2 += As[ao + 2u] * bvec;
+            c3 += As[ao + 3u] * bvec;
+        }
+        barrier();
+    }
+    uint gr0 = row_base + ty * 4u;
+    uint col = col_base + tx * 4u;
+    store_row(gr0, col, c0);
+    store_row(gr0 + 1u, col, c1);
+    store_row(gr0 + 2u, col, c2);
+    store_row(gr0 + 3u, col, c3);
+}
+"#;
+
 const GLSL_Q8_GATHER: &str = r#"#version 450
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer IDS { uint ids[]; };
@@ -1189,10 +1384,242 @@ void main() {{
     )
 }
 
+fn quant_load_scales_and_chunks(fmt: QuantFmt, blk_shift: u32, sub_mask: u32) -> &'static str {
+    let _ = (blk_shift, sub_mask);
+    match fmt {
+        QuantFmt::Q8_0 => {
+            r#"
+void load_chunk8(uint blk, uint kb32, uint kq, uint col, float d, uint sc_unused, out float out8[8]) {
+    uint qbase = blk * 8u + (kq >> 2u);
+    uint w0 = wq[qbase];
+    uint w1 = wq[qbase + 1u];
+    out8[0] = d * float(int(w0 << 24u) >> 24u);
+    out8[1] = d * float(int(w0 << 16u) >> 24u);
+    out8[2] = d * float(int(w0 << 8u) >> 24u);
+    out8[3] = d * float(int(w0) >> 24u);
+    out8[4] = d * float(int(w1 << 24u) >> 24u);
+    out8[5] = d * float(int(w1 << 16u) >> 24u);
+    out8[6] = d * float(int(w1 << 8u) >> 24u);
+    out8[7] = d * float(int(w1) >> 24u);
+}
+"#
+        }
+        QuantFmt::Q4_0 => {
+            r#"
+void load_chunk8(uint blk, uint kb32, uint kq, uint col, float d, uint sc_unused, out float out8[8]) {
+    uint qbase = blk * 4u + ((kq & 15u) >> 2u);
+    uint w0 = wq[qbase];
+    uint w1 = wq[qbase + 1u];
+    if (kq < 16u) {
+        out8[0] = d * float(int(w0 & 15u) - 8);
+        out8[1] = d * float(int((w0 >> 8u) & 15u) - 8);
+        out8[2] = d * float(int((w0 >> 16u) & 15u) - 8);
+        out8[3] = d * float(int((w0 >> 24u) & 15u) - 8);
+        out8[4] = d * float(int(w1 & 15u) - 8);
+        out8[5] = d * float(int((w1 >> 8u) & 15u) - 8);
+        out8[6] = d * float(int((w1 >> 16u) & 15u) - 8);
+        out8[7] = d * float(int((w1 >> 24u) & 15u) - 8);
+    } else {
+        out8[0] = d * float(int((w0 >> 4u) & 15u) - 8);
+        out8[1] = d * float(int((w0 >> 12u) & 15u) - 8);
+        out8[2] = d * float(int((w0 >> 20u) & 15u) - 8);
+        out8[3] = d * float(int((w0 >> 28u) & 15u) - 8);
+        out8[4] = d * float(int((w1 >> 4u) & 15u) - 8);
+        out8[5] = d * float(int((w1 >> 12u) & 15u) - 8);
+        out8[6] = d * float(int((w1 >> 20u) & 15u) - 8);
+        out8[7] = d * float(int((w1 >> 28u) & 15u) - 8);
+    }
+}
+"#
+        }
+        QuantFmt::Q4K => {
+            r#"
+void load_chunk8(uint blk, uint kb32, uint kq, uint col, vec2 dm, uvec2 sm, out float out8[8]) {
+    uint chunk = kb32 >> 1u;
+    uint sub = kb32 & 1u;
+    float d_sc = dm.x * float(sm.x);
+    float m_mn = dm.y * float(sm.y);
+    uint qbase = ((blk * 128u + chunk * 32u + kq) >> 2u);
+    uint w0 = wq[qbase];
+    uint w1 = wq[qbase + 1u];
+    uint sh = sub * 4u;
+    out8[0] = d_sc * float((w0 >> sh) & 15u) - m_mn;
+    out8[1] = d_sc * float((w0 >> (8u + sh)) & 15u) - m_mn;
+    out8[2] = d_sc * float((w0 >> (16u + sh)) & 15u) - m_mn;
+    out8[3] = d_sc * float((w0 >> (24u + sh)) & 15u) - m_mn;
+    out8[4] = d_sc * float((w1 >> sh) & 15u) - m_mn;
+    out8[5] = d_sc * float((w1 >> (8u + sh)) & 15u) - m_mn;
+    out8[6] = d_sc * float((w1 >> (16u + sh)) & 15u) - m_mn;
+    out8[7] = d_sc * float((w1 >> (24u + sh)) & 15u) - m_mn;
+}
+"#
+        }
+        QuantFmt::Q5K => {
+            r#"
+void load_chunk8(uint blk, uint kb32, uint kq, uint col, vec2 dm, uvec2 sm, out float out8[8]) {
+    uint chunk = kb32 >> 1u;
+    uint sub = kb32 & 1u;
+    float d_sc = dm.x * float(sm.x);
+    float m_mn = dm.y * float(sm.y);
+    uint qb_base = ((blk * 160u + chunk * 32u + kq) >> 2u);
+    uint hb_base = ((blk * 160u + 128u + kq) >> 2u);
+    uint qw0 = wq[qb_base];
+    uint qw1 = wq[qb_base + 1u];
+    uint hw0 = wq[hb_base];
+    uint hw1 = wq[hb_base + 1u];
+    uint sh = sub * 4u;
+    out8[0] = d_sc * float(((qw0 >> sh) & 15u) | (((hw0 >> kb32) & 1u) << 4u)) - m_mn;
+    out8[1] = d_sc * float(((qw0 >> (8u + sh)) & 15u) | ((((hw0 >> 8u) >> kb32) & 1u) << 4u)) - m_mn;
+    out8[2] = d_sc * float(((qw0 >> (16u + sh)) & 15u) | ((((hw0 >> 16u) >> kb32) & 1u) << 4u)) - m_mn;
+    out8[3] = d_sc * float(((qw0 >> (24u + sh)) & 15u) | ((((hw0 >> 24u) >> kb32) & 1u) << 4u)) - m_mn;
+    out8[4] = d_sc * float(((qw1 >> sh) & 15u) | (((hw1 >> kb32) & 1u) << 4u)) - m_mn;
+    out8[5] = d_sc * float(((qw1 >> (8u + sh)) & 15u) | ((((hw1 >> 8u) >> kb32) & 1u) << 4u)) - m_mn;
+    out8[6] = d_sc * float(((qw1 >> (16u + sh)) & 15u) | ((((hw1 >> 16u) >> kb32) & 1u) << 4u)) - m_mn;
+    out8[7] = d_sc * float(((qw1 >> (24u + sh)) & 15u) | ((((hw1 >> 24u) >> kb32) & 1u) << 4u)) - m_mn;
+}
+"#
+        }
+        QuantFmt::Q6K => {
+            r#"
+void load_chunk8(uint blk, uint kb32, uint kq, uint half_i, uint quad, float ds, out float out8[8]) {
+    uint ql_base = ((blk * 192u + half_i * 64u + (quad & 1u) * 32u + kq) >> 2u);
+    uint qh_base = ((blk * 192u + 128u + half_i * 32u + kq) >> 2u);
+    uint ql0 = wq[ql_base];
+    uint ql1 = wq[ql_base + 1u];
+    uint qh0 = wq[qh_base];
+    uint qh1 = wq[qh_base + 1u];
+    uint lo_sh = (quad >= 2u) ? 4u : 0u;
+    uint hi_sh = quad * 2u;
+    out8[0] = ds * float(int(((ql0 >> lo_sh) & 15u) | (((qh0 >> hi_sh) & 3u) << 4u)) - 32);
+    out8[1] = ds * float(int(((ql0 >> (8u + lo_sh)) & 15u) | ((((qh0 >> 8u) >> hi_sh) & 3u) << 4u)) - 32);
+    out8[2] = ds * float(int(((ql0 >> (16u + lo_sh)) & 15u) | ((((qh0 >> 16u) >> hi_sh) & 3u) << 4u)) - 32);
+    out8[3] = ds * float(int(((ql0 >> (24u + lo_sh)) & 15u) | ((((qh0 >> 24u) >> hi_sh) & 3u) << 4u)) - 32);
+    out8[4] = ds * float(int(((ql1 >> lo_sh) & 15u) | (((qh1 >> hi_sh) & 3u) << 4u)) - 32);
+    out8[5] = ds * float(int(((ql1 >> (8u + lo_sh)) & 15u) | ((((qh1 >> 8u) >> hi_sh) & 3u) << 4u)) - 32);
+    out8[6] = ds * float(int(((ql1 >> (16u + lo_sh)) & 15u) | ((((qh1 >> 16u) >> hi_sh) & 3u) << 4u)) - 32);
+    out8[7] = ds * float(int(((ql1 >> (24u + lo_sh)) & 15u) | ((((qh1 >> 24u) >> hi_sh) & 3u) << 4u)) - 32);
+}
+"#
+        }
+    }
+}
+
+fn quant_bs_load_64(fmt: QuantFmt) -> &'static str {
+    match fmt {
+        QuantFmt::Q8_0 | QuantFmt::Q4_0 => {
+            r#"
+        if (gc < pc.n) {
+            uint blk = gc * pc.nb + kb;
+            float d = uintBitsToFloat(wa[blk]);
+            float v8[8];
+            load_chunk8(blk, 0u, kq, 0u, d, 0u, v8);
+            for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = v8[j]; }
+        } else {
+            for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = 0.0; }
+        }
+"#
+        }
+        QuantFmt::Q4K | QuantFmt::Q5K => {
+            r#"
+        if (gc < pc.n) {
+            uint blk = gc * pc.nb + (kb >> 3u);
+            uint kb32 = kb & 7u;
+            vec2 dm = unpackHalf2x16(wa[blk * 4u]);
+            uvec2 sm = k4_sc_min(blk, kb32);
+            float v8[8];
+            load_chunk8(blk, kb32, kq, 0u, dm, sm, v8);
+            for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = v8[j]; }
+        } else {
+            for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = 0.0; }
+        }
+"#
+        }
+        QuantFmt::Q6K => {
+            r#"
+        if (gc < pc.n) {
+            uint blk = gc * pc.nb + (kb >> 3u);
+            uint kb32 = kb & 7u;
+            uint half_i = kb32 >> 2u;
+            uint quad = kb32 & 3u;
+            float d = unpackHalf2x16(wa[blk * 5u + 4u]).x;
+            uint is = half_i * 8u + quad * 2u + (kq >> 4u);
+            float ds = d * float(sbyte_wa(blk * 20u + is));
+            float v8[8];
+            load_chunk8(blk, kb32, kq, half_i, quad, ds, v8);
+            for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = v8[j]; }
+        } else {
+            for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = 0.0; }
+        }
+"#
+        }
+    }
+}
+
+fn quant_bs_load_m32(fmt: QuantFmt) -> &'static str {
+    match fmt {
+        QuantFmt::Q8_0 | QuantFmt::Q4_0 => {
+            r#"
+        if (gc < pc.n) {
+            uint blk = gc * pc.nb + kb;
+            float d = uintBitsToFloat(wa[blk]);
+            for (uint c = 0u; c < 2u; c++) {
+                uint kq = kq0 + c * 8u;
+                float v8[8];
+                load_chunk8(blk, 0u, kq, 0u, d, 0u, v8);
+                for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = v8[j]; }
+            }
+        } else {
+            for (uint j = 0u; j < 16u; j++) { Bs[(kq0 + j) * 65u + wr] = 0.0; }
+        }
+"#
+        }
+        QuantFmt::Q4K | QuantFmt::Q5K => {
+            r#"
+        if (gc < pc.n) {
+            uint blk = gc * pc.nb + (kb >> 3u);
+            uint kb32 = kb & 7u;
+            vec2 dm = unpackHalf2x16(wa[blk * 4u]);
+            uvec2 sm = k4_sc_min(blk, kb32);
+            for (uint c = 0u; c < 2u; c++) {
+                uint kq = kq0 + c * 8u;
+                float v8[8];
+                load_chunk8(blk, kb32, kq, 0u, dm, sm, v8);
+                for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = v8[j]; }
+            }
+        } else {
+            for (uint j = 0u; j < 16u; j++) { Bs[(kq0 + j) * 65u + wr] = 0.0; }
+        }
+"#
+        }
+        QuantFmt::Q6K => {
+            r#"
+        if (gc < pc.n) {
+            uint blk = gc * pc.nb + (kb >> 3u);
+            uint kb32 = kb & 7u;
+            uint half_i = kb32 >> 2u;
+            uint quad = kb32 & 3u;
+            float d = unpackHalf2x16(wa[blk * 5u + 4u]).x;
+            uint is = half_i * 8u + quad * 2u + half_p;
+            float ds = d * float(sbyte_wa(blk * 20u + is));
+            for (uint c = 0u; c < 2u; c++) {
+                uint kq = kq0 + c * 8u;
+                float v8[8];
+                load_chunk8(blk, kb32, kq, half_i, quad, ds, v8);
+                for (uint j = 0u; j < 8u; j++) { Bs[(kq + j) * 65u + wr] = v8[j]; }
+            }
+        } else {
+            for (uint j = 0u; j < 16u; j++) { Bs[(kq0 + j) * 65u + wr] = 0.0; }
+        }
+"#
+        }
+    }
+}
+
 fn quant_gemm_src(fmt: QuantFmt) -> String {
-    let elem = quant_elem_fn(fmt);
     let blk_shift = if fmt.block_elems() == 256 { 3u32 } else { 0u32 };
     let sub_mask = if fmt.block_elems() == 256 { 7u32 } else { 0u32 };
+    let loader = quant_load_scales_and_chunks(fmt, blk_shift, sub_mask);
+    let bs_load = quant_bs_load_64(fmt);
     format!(
         r#"#version 450
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -1205,7 +1632,7 @@ layout(push_constant, std430) uniform PC {{
     uint x_off; uint ldx; uint y_off; uint ldy; uint c0;
 }} pc;
 {QUANT_BYTE_HELPERS}
-{elem}
+{loader}
 shared float As[2080];
 shared float Bs[2080];
 void store_row(uint gr, uint col, vec4 v) {{
@@ -1237,20 +1664,83 @@ void main() {{
             As[kk * 65u + rr] = av;
         }}
         uint kq = part * 8u;
-        if (gc < pc.n) {{
-            uint blk = gc * pc.nb + (kb >> {blk_shift}u);
-            uint e0 = ((kb & {sub_mask}u) * 32u) + kq;
-            for (uint j = 0u; j < 8u; j++) {{
-                Bs[(kq + j) * 65u + wr] = q_elem(blk, e0 + j);
-            }}
-        }} else {{
-            for (uint j = 0u; j < 8u; j++) {{
-                Bs[(kq + j) * 65u + wr] = 0.0;
-            }}
-        }}
+{bs_load}
         barrier();
         for (uint kk = 0u; kk < 32u; kk++) {{
             uint ao = kk * 65u + ty * 4u;
+            uint bo = kk * 65u + tx * 4u;
+            vec4 bvec = vec4(Bs[bo], Bs[bo + 1u], Bs[bo + 2u], Bs[bo + 3u]);
+            c0 += As[ao] * bvec;
+            c1 += As[ao + 1u] * bvec;
+            c2 += As[ao + 2u] * bvec;
+            c3 += As[ao + 3u] * bvec;
+        }}
+        barrier();
+    }}
+    uint gr0 = row_base + ty * 4u;
+    uint col = col_base + tx * 4u;
+    store_row(gr0, col, c0);
+    store_row(gr0 + 1u, col, c1);
+    store_row(gr0 + 2u, col, c2);
+    store_row(gr0 + 3u, col, c3);
+}}
+"#
+    )
+}
+
+fn quant_gemm_m32_src(fmt: QuantFmt) -> String {
+    let blk_shift = if fmt.block_elems() == 256 { 3u32 } else { 0u32 };
+    let sub_mask = if fmt.block_elems() == 256 { 7u32 } else { 0u32 };
+    let loader = quant_load_scales_and_chunks(fmt, blk_shift, sub_mask);
+    let bs_load = quant_bs_load_m32(fmt);
+    format!(
+        r#"#version 450
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0) readonly buffer X {{ float x[]; }};
+layout(set = 0, binding = 1) readonly buffer WQ {{ uint wq[]; }};
+layout(set = 0, binding = 2) readonly buffer WA {{ uint wa[]; }};
+layout(set = 0, binding = 3) buffer Y {{ float y[]; }};
+layout(push_constant, std430) uniform PC {{
+    uint m; uint n; uint k; uint nb;
+    uint x_off; uint ldx; uint y_off; uint ldy; uint c0;
+}} pc;
+{QUANT_BYTE_HELPERS}
+{loader}
+shared float As[1056];
+shared float Bs[2080];
+void store_row(uint gr, uint col, vec4 v) {{
+    if (gr >= pc.m) {{ return; }}
+    uint o = pc.y_off + gr * pc.ldy;
+    if (col < pc.n) {{ y[o + col] = v.x; }}
+    if (col + 1u < pc.n) {{ y[o + col + 1u] = v.y; }}
+    if (col + 2u < pc.n) {{ y[o + col + 2u] = v.z; }}
+    if (col + 3u < pc.n) {{ y[o + col + 3u] = v.w; }}
+}}
+void main() {{
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row_base = gl_WorkGroupID.y * 32u;
+    uint col_base = pc.c0 + gl_WorkGroupID.x * 64u;
+    vec4 c0 = vec4(0.0); vec4 c1 = vec4(0.0); vec4 c2 = vec4(0.0); vec4 c3 = vec4(0.0);
+    uint wr = tid >> 1u;
+    uint half_p = tid & 1u;
+    uint gc = col_base + wr;
+    uint kq0 = half_p * 16u;
+    uint nk32 = pc.k >> 5u;
+    for (uint kb = 0u; kb < nk32; kb++) {{
+        for (uint l = 0u; l < 8u; l++) {{
+            uint e = tid + l * 128u;
+            uint kk = e & 31u;
+            uint rr = e >> 5u;
+            uint gr = row_base + rr;
+            float av = (gr < pc.m) ? x[pc.x_off + gr * pc.ldx + kb * 32u + kk] : 0.0;
+            As[kk * 33u + rr] = av;
+        }}
+{bs_load}
+        barrier();
+        for (uint kk = 0u; kk < 32u; kk++) {{
+            uint ao = kk * 33u + ty * 4u;
             uint bo = kk * 65u + tx * 4u;
             vec4 bvec = vec4(Bs[bo], Bs[bo + 1u], Bs[bo + 2u], Bs[bo + 3u]);
             c0 += As[ao] * bvec;
@@ -1518,7 +2008,7 @@ impl GpuQuant {
         self.nblocks * self.fmt.ggml_block_bytes()
     }
 
-    fn qs_bind(&self) -> Bind {
+    pub(crate) fn qs_bind(&self) -> Bind {
         Bind {
             buffer: self.buf.buffer,
             offset: 0,
@@ -1526,7 +2016,7 @@ impl GpuQuant {
         }
     }
 
-    fn aux_bind(&self) -> Bind {
+    pub(crate) fn aux_bind(&self) -> Bind {
         Bind {
             buffer: self.buf.buffer,
             offset: self.aux_off as u64,
@@ -1578,44 +2068,76 @@ impl GpuQuant {
         let nb = k / be;
         let gemv = m <= GEMV_MAX_M;
         let x_aligned = !unified(dev.ctx()) || x_off % 4 == 0;
+        let use_q8_128_base = self.fmt == QuantFmt::Q8_0
+            && m >= 128
+            && n >= 128
+            && x_aligned
+            && k % 32 == 0
+            && n % 4 == 0;
+        let tile = if use_q8_128_base { 128 } else { 64 };
         let tag = self.fmt.tag();
-        let kern = match (self.fmt, gemv, x_aligned) {
-            (QuantFmt::Q8_0, true, true) => {
-                shaders::kernel(&dev, "q8_gemv_v", 4, 36, || GLSL_Q8_GEMV_V.to_string())?
-            }
-            (QuantFmt::Q8_0, true, false) => {
-                shaders::kernel(&dev, "q8_gemv", 4, 36, || GLSL_Q8_GEMV.to_string())?
-            }
-            (QuantFmt::Q8_0, false, _) => {
-                shaders::kernel(&dev, "q8_gemm", 4, 36, || GLSL_Q8_GEMM.to_string())?
-            }
-            (fmt, true, _) => {
-                shaders::kernel(&dev, &format!("{tag}_gemv"), 4, 36, || quant_gemv_src(fmt))?
-            }
-            (fmt, false, _) => {
-                shaders::kernel(&dev, &format!("{tag}_gemm"), 4, 36, || quant_gemm_src(fmt))?
-            }
-        };
         let max_groups = dev.limits().max_workgroup_count;
         let ctx = dev.ctx();
         let row_bytes = k * 4;
         let mut band = if unified(ctx) || m * row_bytes <= scratch_cap() {
             m
         } else {
-            ((scratch_cap() / row_bytes) / 64 * 64).max(64).min(m)
+            ((scratch_cap() / row_bytes) / tile * tile).max(tile).min(m)
         };
         if !gemv && unified(ctx) {
-            // Ensure even a 64-col tile dispatch stays within MAX_DISPATCH_FLOPS on iGPU (P3b-F05).
-            let max_rows_for_flops = (MAX_DISPATCH_FLOPS / (2 * 64 * k).max(1)) / 64 * 64;
-            if max_rows_for_flops >= 64 && band > max_rows_for_flops {
+            // Ensure even a tile-wide dispatch stays within MAX_DISPATCH_FLOPS on iGPU (P3b-F05).
+            let max_rows_for_flops = (MAX_DISPATCH_FLOPS / (2 * tile * k).max(1)) / tile * tile;
+            if max_rows_for_flops >= tile && band > max_rows_for_flops {
                 band = max_rows_for_flops.min(m);
             }
         }
         let cols_per = if gemv {
             (max_groups[0] as usize).min(65535) * 8
         } else {
-            let by_flops = (MAX_DISPATCH_FLOPS / (2 * band.min(m) * k).max(1)) / 64 * 64;
-            by_flops.max(64).min((max_groups[0] as usize).min(65535) * 64)
+            let by_flops = (MAX_DISPATCH_FLOPS / (2 * band.min(m) * k).max(1)) / tile * tile;
+            by_flops.max(tile).min((max_groups[0] as usize).min(65535) * tile)
+        };
+        // Pre-resolve kernels needed for any band of this matmul.
+        let kern_gemv = if gemv {
+            Some(match (self.fmt, x_aligned) {
+                (QuantFmt::Q8_0, true) => {
+                    shaders::kernel(&dev, "q8_gemv_v", 4, 36, || GLSL_Q8_GEMV_V.to_string())?
+                }
+                (QuantFmt::Q8_0, false) => {
+                    shaders::kernel(&dev, "q8_gemv", 4, 36, || GLSL_Q8_GEMV.to_string())?
+                }
+                (fmt, _) => {
+                    shaders::kernel(&dev, &format!("{tag}_gemv"), 4, 36, || quant_gemv_src(fmt))?
+                }
+            })
+        } else {
+            None
+        };
+        let kern_128 = if use_q8_128_base {
+            Some(shaders::kernel(&dev, "q8_gemm_128", 4, 36, || GLSL_Q8_GEMM_128.to_string())?)
+        } else {
+            None
+        };
+        let kern_m32 = if !gemv && (band <= 32 || (m % band > 0 && m % band <= 32)) {
+            Some(if self.fmt == QuantFmt::Q8_0 {
+                shaders::kernel(&dev, "q8_gemm_m32", 4, 36, || GLSL_Q8_GEMM_M32.to_string())?
+            } else {
+                shaders::kernel(&dev, &format!("{tag}_gemm_m32"), 4, 36, || quant_gemm_m32_src(self.fmt))?
+            })
+        } else {
+            None
+        };
+        let need_64 = !gemv
+            && ((band > 32 && (!use_q8_128_base || band < 128))
+                || (m % band > 32 && (!use_q8_128_base || m % band < 128)));
+        let kern_64 = if need_64 {
+            Some(if self.fmt == QuantFmt::Q8_0 {
+                shaders::kernel(&dev, "q8_gemm", 4, 36, || GLSL_Q8_GEMM.to_string())?
+            } else {
+                shaders::kernel(&dev, &format!("{tag}_gemm"), 4, 36, || quant_gemm_src(self.fmt))?
+            })
+        } else {
+            None
         };
         // If VRAM scratch allocation fails under high weight pressure, fall back to binding
         // host-visible X directly on GPU rather than downloading weights to CPU (P3b-F02).
@@ -1627,6 +2149,15 @@ impl GpuQuant {
         let mut r0 = 0;
         while r0 < m {
             let rows = band.min(m - r0);
+            let (kern_ref, tile_r, tile_c) = if gemv {
+                (kern_gemv.as_ref().unwrap().as_ref(), 1usize, 8usize)
+            } else if use_q8_128_base && rows >= 128 {
+                (kern_128.as_ref().unwrap().as_ref(), 128usize, 128usize)
+            } else if rows <= 32 {
+                (kern_m32.as_ref().unwrap().as_ref(), 32usize, 64usize)
+            } else {
+                (kern_64.as_ref().unwrap().as_ref(), 64usize, 64usize)
+            };
             let (x_bind, xo, prefix) = match &scratch_guard {
                 None => (storage_bind(xs), x_off + r0 * k, Vec::new()),
                 Some(s) => {
@@ -1659,11 +2190,11 @@ impl GpuQuant {
                 let groups = if gemv {
                     [cols.div_ceil(8) as u32, rows as u32, 1]
                 } else {
-                    [cols.div_ceil(64) as u32, rows.div_ceil(64) as u32, 1]
+                    [cols.div_ceil(tile_c) as u32, rows.div_ceil(tile_r) as u32, 1]
                 };
                 let p = push(&[rows, (c0 + cols), k, nb, xo, k, r0 * n, n, c0]);
                 dispatches.push(Op::Dispatch {
-                    kernel: kern.as_ref(),
+                    kernel: kern_ref,
                     binds: vec![x_bind, self.qs_bind(), self.aux_bind(), storage_bind(&out)],
                     push: p,
                     groups,
@@ -2114,11 +2645,301 @@ void main() {{
     )
 }
 
+fn dense_gemm_nt_src(decl: &str, load: &str) -> String {
+    format!(
+        r#"#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer X {{ float x[]; }};
+layout(set = 0, binding = 1) readonly buffer W {{ {decl} }};
+layout(set = 0, binding = 2) buffer Y {{ float y[]; }};
+{DENSE_PC}
+shared float As[1040];
+shared float Bs[1040];
+float load_w(uint i) {{ {load} }}
+void store_row(uint gr, uint col, vec4 v) {{
+    if (gr >= pc.m) {{
+        return;
+    }}
+    uint o = pc.y_off + gr * pc.ldy;
+    if (col < pc.n) {{ y[o + col] = v.x; }}
+    if (col + 1u < pc.n) {{ y[o + col + 1u] = v.y; }}
+    if (col + 2u < pc.n) {{ y[o + col + 2u] = v.z; }}
+    if (col + 3u < pc.n) {{ y[o + col + 3u] = v.w; }}
+}}
+void main() {{
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row_base = gl_WorkGroupID.y * 64u;
+    uint col_base = pc.c0 + gl_WorkGroupID.x * 64u;
+    vec4 c0 = vec4(0.0);
+    vec4 c1 = vec4(0.0);
+    vec4 c2 = vec4(0.0);
+    vec4 c3 = vec4(0.0);
+    for (uint k0 = 0u; k0 < pc.k; k0 += 16u) {{
+        for (uint l = 0u; l < 4u; l++) {{
+            uint e = tid + l * 256u;
+            uint kk = e % 16u;
+            uint rr = e / 16u;
+            uint gr = row_base + rr;
+            uint gk = k0 + kk;
+            float av = 0.0;
+            if (gr < pc.m && gk < pc.k) {{
+                av = x[pc.x_off + gr * pc.ldx + gk];
+            }}
+            As[kk * 65u + rr] = av;
+            // For sbk == 1 (NT linear weights), k is contiguous so e % 16 gives coalesced loads.
+            uint kb = e % 16u;
+            uint cc = e / 16u;
+            uint gc = col_base + cc;
+            uint gkb = k0 + kb;
+            float bv = 0.0;
+            if (gc < pc.n && gkb < pc.k) {{
+                bv = load_w(pc.w_off + gc * pc.sbn + gkb);
+            }}
+            Bs[kb * 65u + cc] = bv;
+        }}
+        barrier();
+        for (uint kk = 0u; kk < 16u; kk++) {{
+            uint ao = kk * 65u + ty * 4u;
+            uint bo = kk * 65u + tx * 4u;
+            vec4 bvec = vec4(Bs[bo], Bs[bo + 1u], Bs[bo + 2u], Bs[bo + 3u]);
+            c0 += As[ao] * bvec;
+            c1 += As[ao + 1u] * bvec;
+            c2 += As[ao + 2u] * bvec;
+            c3 += As[ao + 3u] * bvec;
+        }}
+        barrier();
+    }}
+    uint gr0 = row_base + ty * 4u;
+    uint col = col_base + tx * 4u;
+    store_row(gr0, col, c0);
+    store_row(gr0 + 1u, col, c1);
+    store_row(gr0 + 2u, col, c2);
+    store_row(gr0 + 3u, col, c3);
+}}
+"#
+    )
+}
+
+fn dense_gemm_nt_vec4_src(dtype: DType) -> Option<String> {
+    let (w_decl, w_load) = match dtype {
+        DType::F32 => (
+            "vec4 w4[];",
+            "vec4 bv = w4[(pc.w_off >> 2u) + gc * (pc.sbn >> 2u) + gk4];",
+        ),
+        DType::F16 => (
+            "uvec2 w2[];",
+            "uvec2 q = w2[(pc.w_off >> 2u) + gc * (pc.sbn >> 2u) + gk4]; vec4 bv = vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));",
+        ),
+        DType::BF16 => (
+            "uvec2 w2[];",
+            "uvec2 q = w2[(pc.w_off >> 2u) + gc * (pc.sbn >> 2u) + gk4]; vec4 bv = vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 4294901760u), uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 4294901760u));",
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        r#"#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer X {{ vec4 x4[]; }};
+layout(set = 0, binding = 1) readonly buffer W {{ {w_decl} }};
+layout(set = 0, binding = 2) buffer Y {{ float y[]; }};
+{DENSE_PC}
+shared float As[1040];
+shared float Bs[1040];
+void store_row(uint gr, uint col, vec4 v) {{
+    if (gr >= pc.m) {{
+        return;
+    }}
+    uint o = pc.y_off + gr * pc.ldy;
+    if (col < pc.n) {{ y[o + col] = v.x; }}
+    if (col + 1u < pc.n) {{ y[o + col + 1u] = v.y; }}
+    if (col + 2u < pc.n) {{ y[o + col + 2u] = v.z; }}
+    if (col + 3u < pc.n) {{ y[o + col + 3u] = v.w; }}
+}}
+void main() {{
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row_base = gl_WorkGroupID.y * 64u;
+    uint col_base = pc.c0 + gl_WorkGroupID.x * 64u;
+    uint rc = tid >> 2u;
+    uint k4 = tid & 3u;
+    uint gr = row_base + rc;
+    uint gc = col_base + rc;
+    uint x_row_off = (pc.x_off >> 2u) + gr * (pc.ldx >> 2u);
+    vec4 c0 = vec4(0.0);
+    vec4 c1 = vec4(0.0);
+    vec4 c2 = vec4(0.0);
+    vec4 c3 = vec4(0.0);
+    for (uint k0 = 0u; k0 < pc.k; k0 += 16u) {{
+        uint gk4 = (k0 >> 2u) + k4;
+        bool k_in = (gk4 * 4u) < pc.k;
+        vec4 av = (gr < pc.m && k_in) ? x4[x_row_off + gk4] : vec4(0.0);
+        uint kk0 = k4 * 4u;
+        As[kk0 * 65u + rc] = av.x;
+        As[(kk0 + 1u) * 65u + rc] = av.y;
+        As[(kk0 + 2u) * 65u + rc] = av.z;
+        As[(kk0 + 3u) * 65u + rc] = av.w;
+        vec4 bv = vec4(0.0);
+        if (gc < pc.n && k_in) {{
+            {w_load}
+        }}
+        Bs[kk0 * 65u + rc] = bv.x;
+        Bs[(kk0 + 1u) * 65u + rc] = bv.y;
+        Bs[(kk0 + 2u) * 65u + rc] = bv.z;
+        Bs[(kk0 + 3u) * 65u + rc] = bv.w;
+        barrier();
+        for (uint kk = 0u; kk < 16u; kk++) {{
+            uint ao = kk * 65u + ty * 4u;
+            uint bo = kk * 65u + tx * 4u;
+            vec4 bvec = vec4(Bs[bo], Bs[bo + 1u], Bs[bo + 2u], Bs[bo + 3u]);
+            c0 += As[ao] * bvec;
+            c1 += As[ao + 1u] * bvec;
+            c2 += As[ao + 2u] * bvec;
+            c3 += As[ao + 3u] * bvec;
+        }}
+        barrier();
+    }}
+    uint gr0 = row_base + ty * 4u;
+    uint col = col_base + tx * 4u;
+    store_row(gr0, col, c0);
+    store_row(gr0 + 1u, col, c1);
+    store_row(gr0 + 2u, col, c2);
+    store_row(gr0 + 3u, col, c3);
+}}
+"#
+    ))
+}
+
+fn dense_gemm_nt_vec4_128_src(dtype: DType) -> Option<String> {
+    let (w_decl, w_load0, w_load1) = match dtype {
+        DType::F32 => (
+            "vec4 w4[];",
+            "vec4 b0 = (gc0 < pc.n && k_in) ? w4[(pc.w_off >> 2u) + gc0 * (pc.sbn >> 2u) + gk4] : vec4(0.0);",
+            "vec4 b1 = (gc1 < pc.n && k_in) ? w4[(pc.w_off >> 2u) + gc1 * (pc.sbn >> 2u) + gk4] : vec4(0.0);",
+        ),
+        DType::F16 => (
+            "uvec2 w2[];",
+            "vec4 b0 = vec4(0.0); if (gc0 < pc.n && k_in) { uvec2 q = w2[(pc.w_off >> 2u) + gc0 * (pc.sbn >> 2u) + gk4]; b0 = vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y)); }",
+            "vec4 b1 = vec4(0.0); if (gc1 < pc.n && k_in) { uvec2 q = w2[(pc.w_off >> 2u) + gc1 * (pc.sbn >> 2u) + gk4]; b1 = vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y)); }",
+        ),
+        DType::BF16 => (
+            "uvec2 w2[];",
+            "vec4 b0 = vec4(0.0); if (gc0 < pc.n && k_in) { uvec2 q = w2[(pc.w_off >> 2u) + gc0 * (pc.sbn >> 2u) + gk4]; b0 = vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 4294901760u), uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 4294901760u)); }",
+            "vec4 b1 = vec4(0.0); if (gc1 < pc.n && k_in) { uvec2 q = w2[(pc.w_off >> 2u) + gc1 * (pc.sbn >> 2u) + gk4]; b1 = vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 4294901760u), uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 4294901760u)); }",
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        r#"#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer X {{ vec4 x4[]; }};
+layout(set = 0, binding = 1) readonly buffer W {{ {w_decl} }};
+layout(set = 0, binding = 2) buffer Y {{ vec4 y4[]; }};
+{DENSE_PC}
+shared float As[2064];
+shared float Bs[2064];
+void store_row4(uint gr, uint col, vec4 v) {{
+    if (gr < pc.m && col + 3u < pc.n) {{
+        y4[(pc.y_off >> 2u) + gr * (pc.ldy >> 2u) + (col >> 2u)] = v;
+    }}
+}}
+void main() {{
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row_base = gl_WorkGroupID.y * 128u;
+    uint col_base = pc.c0 + gl_WorkGroupID.x * 128u;
+    uint rc0 = tid >> 2u;
+    uint rc1 = rc0 + 64u;
+    uint k4 = tid & 3u;
+    uint gr0 = row_base + rc0;
+    uint gr1 = row_base + rc1;
+    uint gc0 = col_base + rc0;
+    uint gc1 = col_base + rc1;
+    uint x_off4 = pc.x_off >> 2u;
+    uint ldx4 = pc.ldx >> 2u;
+    vec4 c00 = vec4(0.0); vec4 c01 = vec4(0.0);
+    vec4 c10 = vec4(0.0); vec4 c11 = vec4(0.0);
+    vec4 c20 = vec4(0.0); vec4 c21 = vec4(0.0);
+    vec4 c30 = vec4(0.0); vec4 c31 = vec4(0.0);
+    vec4 c40 = vec4(0.0); vec4 c41 = vec4(0.0);
+    vec4 c50 = vec4(0.0); vec4 c51 = vec4(0.0);
+    vec4 c60 = vec4(0.0); vec4 c61 = vec4(0.0);
+    vec4 c70 = vec4(0.0); vec4 c71 = vec4(0.0);
+    for (uint k0 = 0u; k0 < pc.k; k0 += 16u) {{
+        uint gk4 = (k0 >> 2u) + k4;
+        bool k_in = (gk4 * 4u) < pc.k;
+        vec4 a0 = (gr0 < pc.m && k_in) ? x4[x_off4 + gr0 * ldx4 + gk4] : vec4(0.0);
+        vec4 a1 = (gr1 < pc.m && k_in) ? x4[x_off4 + gr1 * ldx4 + gk4] : vec4(0.0);
+        uint kk0 = k4 * 4u;
+        As[kk0 * 129u + rc0] = a0.x;
+        As[(kk0 + 1u) * 129u + rc0] = a0.y;
+        As[(kk0 + 2u) * 129u + rc0] = a0.z;
+        As[(kk0 + 3u) * 129u + rc0] = a0.w;
+        As[kk0 * 129u + rc1] = a1.x;
+        As[(kk0 + 1u) * 129u + rc1] = a1.y;
+        As[(kk0 + 2u) * 129u + rc1] = a1.z;
+        As[(kk0 + 3u) * 129u + rc1] = a1.w;
+        {w_load0}
+        {w_load1}
+        Bs[kk0 * 129u + rc0] = b0.x;
+        Bs[(kk0 + 1u) * 129u + rc0] = b0.y;
+        Bs[(kk0 + 2u) * 129u + rc0] = b0.z;
+        Bs[(kk0 + 3u) * 129u + rc0] = b0.w;
+        Bs[kk0 * 129u + rc1] = b1.x;
+        Bs[(kk0 + 1u) * 129u + rc1] = b1.y;
+        Bs[(kk0 + 2u) * 129u + rc1] = b1.z;
+        Bs[(kk0 + 3u) * 129u + rc1] = b1.w;
+        barrier();
+        for (uint kk = 0u; kk < 16u; kk++) {{
+            uint ao = kk * 129u + ty * 8u;
+            uint bo = kk * 129u + tx * 8u;
+            vec4 b0v = vec4(Bs[bo], Bs[bo + 1u], Bs[bo + 2u], Bs[bo + 3u]);
+            vec4 b1v = vec4(Bs[bo + 4u], Bs[bo + 5u], Bs[bo + 6u], Bs[bo + 7u]);
+            float av0 = As[ao]; float av1 = As[ao + 1u]; float av2 = As[ao + 2u]; float av3 = As[ao + 3u];
+            float av4 = As[ao + 4u]; float av5 = As[ao + 5u]; float av6 = As[ao + 6u]; float av7 = As[ao + 7u];
+            c00 += av0 * b0v; c01 += av0 * b1v;
+            c10 += av1 * b0v; c11 += av1 * b1v;
+            c20 += av2 * b0v; c21 += av2 * b1v;
+            c30 += av3 * b0v; c31 += av3 * b1v;
+            c40 += av4 * b0v; c41 += av4 * b1v;
+            c50 += av5 * b0v; c51 += av5 * b1v;
+            c60 += av6 * b0v; c61 += av6 * b1v;
+            c70 += av7 * b0v; c71 += av7 * b1v;
+        }}
+        barrier();
+    }}
+    uint wg_r = row_base + ty * 8u;
+    uint wg_c = col_base + tx * 8u;
+    store_row4(wg_r, wg_c, c00); store_row4(wg_r, wg_c + 4u, c01);
+    store_row4(wg_r + 1u, wg_c, c10); store_row4(wg_r + 1u, wg_c + 4u, c11);
+    store_row4(wg_r + 2u, wg_c, c20); store_row4(wg_r + 2u, wg_c + 4u, c21);
+    store_row4(wg_r + 3u, wg_c, c30); store_row4(wg_r + 3u, wg_c + 4u, c31);
+    store_row4(wg_r + 4u, wg_c, c40); store_row4(wg_r + 4u, wg_c + 4u, c41);
+    store_row4(wg_r + 5u, wg_c, c50); store_row4(wg_r + 5u, wg_c + 4u, c51);
+    store_row4(wg_r + 6u, wg_c, c60); store_row4(wg_r + 6u, wg_c + 4u, c61);
+    store_row4(wg_r + 7u, wg_c, c70); store_row4(wg_r + 7u, wg_c + 4u, c71);
+}}
+"#
+    ))
+}
+
 const MIRROR_MIN_BYTES: usize = 4 << 20;
 
+fn mirror_after_explicit() -> Option<u32> {
+    static V: OnceLock<Option<u32>> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CANDLE_VULKAN_MIRROR_AFTER")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+    })
+}
+
 fn mirror_after() -> u32 {
-    static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| env_mb("CANDLE_VULKAN_MIRROR_AFTER", 2).max(1) as u32)
+    mirror_after_explicit().unwrap_or(2).max(1)
 }
 
 /// VRAM copy of a weight. `force` mirrors on first use (fixed [`shaders::ExecMode::Gpu`]),
@@ -2244,10 +3065,11 @@ pub(crate) fn dense_matmul(
     // Fixed GPU mode: no size thresholds, no GEMV, mirror on first use, errors are returned
     // (the path never depends on the batch size or on earlier calls).
     let fixed = shaders::exec_mode() == shaders::ExecMode::Gpu;
+    let mixed_f32_p16 = lhs.dtype == DType::F32 && matches!(rhs.dtype, DType::BF16 | DType::F16);
     let worthwhile = fixed
         || rhs.capacity_bytes >= MIRROR_MIN_BYTES
         || (rhs.capacity_bytes >= (256 << 10) && b * m >= 32);
-    if lhs.dtype != rhs.dtype
+    if (lhs.dtype != rhs.dtype && !mixed_f32_p16)
         || !worthwhile
         || (!fixed && 2 * b * m * n * k < (1 << 22))
         || rhs_l.dims().len() < 2
@@ -2278,10 +3100,14 @@ pub(crate) fn dense_matmul(
     {
         return Ok(None);
     }
+    let force_mirror = fixed
+        || (mirror_after_explicit().is_none()
+            && 2usize.saturating_mul(big_m).saturating_mul(n).saturating_mul(k) >= (1 << 26)
+            && rhs.capacity_bytes >= (256 << 10));
     let mirror = if unified(ctx) {
         None
     } else {
-        match mirror_of(rhs, fixed) {
+        match mirror_of(rhs, force_mirror) {
             Some(mb) => Some(mb),
             None if fixed => {
                 return Err(Error::Msg(
@@ -2309,25 +3135,6 @@ pub(crate) fn dense_matmul(
         let (xs, x_off) = GpuQuant::prep_f32_input(dev, lhs, lhs_l, &mut converted)?;
         let out32 = dev.alloc_buffer(big_m * n, DType::F32)?;
         let gemv = !fixed && big_m <= GEMV_MAX_M;
-        let x_aligned = unified(ctx) && x_off % 4 == 0 || !unified(ctx);
-        let vec = dense_vec_variant(rhs.dtype).filter(|&(_, width, _)| {
-            gemv && x_aligned && sbk == 1 && w_off % width == 0 && sbn % width == 0 && k % width == 0
-        });
-        let kern = match (gemv, vec) {
-            (true, Some((vdecl, width, dotv))) => shaders::kernel(
-                dev,
-                &format!("dense_gemv_vx_{tag}"),
-                3,
-                44,
-                || dense_gemv_vec_src(vdecl, width, dotv),
-            )?,
-            (true, None) => {
-                shaders::kernel(dev, &format!("dense_gemv_{tag}"), 3, 44, || dense_gemv_src(decl, load))?
-            }
-            (false, _) => {
-                shaders::kernel(dev, &format!("dense_gemm_{tag}"), 3, 44, || dense_gemm_src(decl, load))?
-            }
-        };
         let max_groups = dev.limits().max_workgroup_count;
         let row_bytes = k * 4;
         let mut band = if unified(ctx) || big_m * row_bytes <= scratch_cap() {
@@ -2341,16 +3148,66 @@ pub(crate) fn dense_matmul(
                 band = max_rows_for_flops.min(big_m);
             }
         }
-        let cols_per = if gemv {
-            (max_groups[0] as usize).min(65535) * 8
-        } else {
-            let by_flops = (MAX_DISPATCH_FLOPS / (2 * band * k).max(1)) / 64 * 64;
-            by_flops.max(64).min((max_groups[0] as usize).min(65535) * 64)
-        };
         let guard = if unified(ctx) {
             None
         } else {
             scratch(dev, band * row_bytes).ok()
+        };
+        let x_vec_ok = guard.is_some() || x_off % 4 == 0;
+        let vec = dense_vec_variant(rhs.dtype).filter(|&(_, width, _)| {
+            gemv && x_vec_ok && sbk == 1 && w_off % width == 0 && sbn % width == 0 && k % width == 0
+        });
+        let vec4_nt = !gemv
+            && sbk == 1
+            && x_vec_ok
+            && k % 4 == 0
+            && sbn % 4 == 0
+            && w_off % 4 == 0
+            && dense_gemm_nt_vec4_src(rhs.dtype).is_some();
+        let vec4_nt_128 = vec4_nt
+            && big_m >= 96
+            && n >= 96
+            && n % 4 == 0
+            && dev.limits().max_shared_memory >= 17408
+            && dense_gemm_nt_vec4_128_src(rhs.dtype).is_some();
+        let tile = if vec4_nt_128 { 128 } else { 64 };
+        let cols_per = if gemv {
+            (max_groups[0] as usize).min(65535) * 8
+        } else {
+            let by_flops = (MAX_DISPATCH_FLOPS / (2 * band * k).max(1)) / tile * tile;
+            by_flops.max(tile).min((max_groups[0] as usize).min(65535) * tile)
+        };
+        let kern = match (gemv, vec, vec4_nt_128, vec4_nt, sbk == 1) {
+            (true, Some((vdecl, width, dotv)), _, _, _) => shaders::kernel(
+                dev,
+                &format!("dense_gemv_vx_{tag}"),
+                3,
+                44,
+                || dense_gemv_vec_src(vdecl, width, dotv),
+            )?,
+            (true, None, _, _, _) => {
+                shaders::kernel(dev, &format!("dense_gemv_{tag}"), 3, 44, || dense_gemv_src(decl, load))?
+            }
+            (false, _, true, _, _) => shaders::kernel(
+                dev,
+                &format!("dense_gemm_nt_v4_128_{tag}"),
+                3,
+                44,
+                || dense_gemm_nt_vec4_128_src(rhs.dtype).unwrap(),
+            )?,
+            (false, _, false, true, _) => shaders::kernel(
+                dev,
+                &format!("dense_gemm_nt_v4_{tag}"),
+                3,
+                44,
+                || dense_gemm_nt_vec4_src(rhs.dtype).unwrap(),
+            )?,
+            (false, _, false, false, true) => {
+                shaders::kernel(dev, &format!("dense_gemm_nt_{tag}"), 3, 44, || dense_gemm_nt_src(decl, load))?
+            }
+            (false, _, false, false, false) => {
+                shaders::kernel(dev, &format!("dense_gemm_{tag}"), 3, 44, || dense_gemm_src(decl, load))?
+            }
         };
         let mut r0 = 0;
         while r0 < big_m {
@@ -2386,7 +3243,7 @@ pub(crate) fn dense_matmul(
                 let groups = if gemv {
                     [cols.div_ceil(8) as u32, rows as u32, 1]
                 } else {
-                    [cols.div_ceil(64) as u32, rows.div_ceil(64) as u32, 1]
+                    [cols.div_ceil(tile) as u32, rows.div_ceil(tile) as u32, 1]
                 };
                 let p = push(&[rows, c0 + cols, k, xo, k, r0 * n, n, w_off, sbk, sbn, c0]);
                 dispatches.push(Op::Dispatch {
@@ -2589,13 +3446,22 @@ mod tests {
         ] {
             validate(&quant_gemv_src(fmt));
             validate(&quant_gemm_src(fmt));
+            validate(&quant_gemm_m32_src(fmt));
             validate(&quant_dequant_src(fmt));
             validate(&quant_gather_src(fmt));
             validate(&quant_moe_src(fmt));
         }
+        validate(GLSL_Q8_GEMM_128);
+        validate(GLSL_Q8_GEMM_M32);
         validate(&unpack_p16_to_f32_src(false));
         validate(&unpack_p16_to_f32_src(true));
         validate(&pack_f32_to_p16_src(false));
         validate(&pack_f32_to_p16_src(true));
+        for dt in [DType::F32, DType::F16, DType::BF16] {
+            let (_, decl, load) = rhs_variant(dt).unwrap();
+            validate(&dense_gemm_nt_src(decl, load));
+            validate(&dense_gemm_nt_vec4_src(dt).unwrap());
+            validate(&dense_gemm_nt_vec4_128_src(dt).unwrap());
+        }
     }
 }

@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const MAX_BINDINGS: u32 = 16;
-pub(crate) const MAX_SETS: u32 = 512;
+pub(crate) const MAX_SETS: u32 = 1024;
 const MAX_RANK: usize = 6;
 const WG: u32 = 256;
 
@@ -205,7 +205,7 @@ pub(crate) fn adaptive_batch_flops(dev: &VulkanDevice) -> u64 {
         return v;
     }
     match dev.ctx().device_type {
-        vk::PhysicalDeviceType::DISCRETE_GPU => 1u64 << 36,
+        vk::PhysicalDeviceType::DISCRETE_GPU => 1u64 << 35,
         vk::PhysicalDeviceType::INTEGRATED_GPU => MAX_IGPU_BATCH_FLOPS,
         _ => MAX_IGPU_BATCH_FLOPS,
     }
@@ -911,11 +911,10 @@ pub(crate) fn run_with_flops(
             .lock()
             .map_err(|_| Error::Msg("vulkan: exec state poisoned".into()))?;
         let budget = adaptive_batch_flops(dev);
-        let igpu_flops_overflow = ctx.default_native
-            && exec.recording
+        let flops_overflow = exec.recording
             && exec.recorded_flops > 0
             && exec.recorded_flops.saturating_add(est_flops) > budget;
-        if exec.recording && (exec.recorded_dispatches >= MAX_SETS || igpu_flops_overflow) {
+        if exec.recording && (exec.recorded_dispatches >= MAX_SETS || flops_overflow) {
             to_recycle.extend(flush_locked(dev, &mut exec)?);
         }
         if !exec.recording {
@@ -1077,13 +1076,11 @@ fn record_ops(
             .lock()
             .map_err(|_| Error::Msg("vulkan: exec state poisoned".into()))?;
         let budget = adaptive_batch_flops(dev);
-        let igpu_flops_overflow = ctx.default_native
-            && exec.recording
+        let flops_overflow = exec.recording
             && exec.recorded_flops > 0
             && exec.recorded_flops.saturating_add(est_flops) > budget;
         if exec.recording
-            && (exec.recorded_dispatches.saturating_add(dispatches) > MAX_SETS
-                || igpu_flops_overflow)
+            && (exec.recorded_dispatches.saturating_add(dispatches) > MAX_SETS || flops_overflow)
         {
             to_recycle.extend(flush_locked(dev, &mut exec)?);
         }
@@ -1307,14 +1304,25 @@ pub(crate) fn span(layout: &Layout) -> usize {
     max + 1
 }
 
+pub(crate) fn batch_continuation_enabled(dev: &VulkanDevice) -> bool {
+    exec_mode() == ExecMode::Auto
+        && dev.ctx().native_ok.load(Ordering::Relaxed)
+        && NATIVE_OVERRIDE.load(Ordering::Relaxed) != 2
+        && env_native() != Some(false)
+        && super::qgpu::enabled(dev)
+        && dev.ctx().has_pending_gpu_work.load(Ordering::Acquire)
+}
+
 fn ready(s: &VulkanStorage, n: usize) -> bool {
-    if s.dtype != DType::F32 || !native_enabled(&s.device) || !fits_u32(n) {
+    if s.dtype != DType::F32 || !fits_u32(n) {
         return false;
     }
-    // If a GPU batch is already open, keep small eligible F32 ops on GPU to avoid forcing a
-    // mid-step flush for a CPU fallback (P3a-F06 / P3a-O03).
-    n >= min_elems()
-        || (n > 0 && s.device.ctx().has_pending_gpu_work.load(Ordering::Acquire))
+    if native_enabled(&s.device) {
+        return n >= min_elems()
+            || (n > 0 && s.device.ctx().has_pending_gpu_work.load(Ordering::Acquire));
+    }
+    // Keep discrete-GPU F32 ops on GPU while a batch is open to eliminate mid-forward host flushes.
+    n > 0 && batch_continuation_enabled(&s.device)
 }
 
 /// Runs `f` and turns an error into a CPU fallback.
@@ -1641,13 +1649,136 @@ pub(crate) fn const_set(
     Ok(false)
 }
 
+fn copy_strided_u32_source() -> String {
+    format!(
+        r#"#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer I {{ uint x[]; }};
+layout(set = 0, binding = 1) buffer O {{ uint y[]; }};
+layout(push_constant, std430) uniform PC {{
+    uint n; uint rank; uint off; uint dst_off;
+    uint dims[6]; uint s0[6];
+}} pc;
+{STRIDED_HEADER}
+void main() {{
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {{
+        y[pc.dst_off + i] = x[strided_index(i, pc.rank, pc.off)];
+    }}
+}}
+"#
+    )
+}
+
+fn copy_strided_u16_source() -> String {
+    format!(
+        r#"#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer I {{ uint x[]; }};
+layout(set = 0, binding = 1) buffer O {{ uint y[]; }};
+layout(push_constant, std430) uniform PC {{
+    uint n; uint rank; uint off; uint dst_off;
+    uint dims[6]; uint s0[6];
+}} pc;
+{STRIDED_HEADER}
+uint load_u16(uint idx) {{
+    uint w = x[idx >> 1u];
+    return ((idx & 1u) == 0u) ? (w & 65535u) : (w >> 16u);
+}}
+void main() {{
+    uint pairs = (pc.n + 1u) >> 1u;
+    uint dst_pair_off = pc.dst_off >> 1u;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint p = gl_GlobalInvocationID.x; p < pairs; p += stride) {{
+        uint i0 = p * 2u;
+        uint lo = load_u16(strided_index(i0, pc.rank, pc.off));
+        uint hi = (i0 + 1u < pc.n) ? load_u16(strided_index(i0 + 1u, pc.rank, pc.off)) : 0u;
+        y[dst_pair_off + p] = (lo & 65535u) | ((hi & 65535u) << 16u);
+    }}
+}}
+"#
+    )
+}
+
 pub(crate) fn copy_strided(
-    _: &VulkanStorage,
-    _: &mut VulkanStorage,
-    _: usize,
-    _: &Layout,
+    src: &VulkanStorage,
+    dst: &mut VulkanStorage,
+    dst_offset: usize,
+    src_l: &Layout,
 ) -> Result<bool> {
-    Ok(false)
+    if src.dtype != dst.dtype || src.buffer == dst.buffer {
+        return Ok(false);
+    }
+    let n = src_l.shape().elem_count();
+    if n == 0 {
+        return Ok(true);
+    }
+    let esz = src.dtype.size_in_bytes();
+    if !matches!(esz, 2 | 4) {
+        return Ok(false);
+    }
+    let dev = &src.device;
+    let pending = dev.ctx().has_pending_gpu_work.load(Ordering::Acquire);
+    let gpu_ok = if native_enabled(dev) {
+        n >= min_elems() || pending
+    } else {
+        batch_continuation_enabled(dev)
+    };
+    if !gpu_ok || !fits_u32(span(src_l)) || !fits_u32(dst_offset.saturating_add(n)) {
+        return Ok(false);
+    }
+    if src_l.is_contiguous()
+        && (src_l.start_offset() * esz) % 4 == 0
+        && (dst_offset * esz) % 4 == 0
+        && (n * esz) % 4 == 0
+    {
+        return attempt("copy_strided_dma", || {
+            run_ops(
+                dev,
+                &[Op::Copy {
+                    src: src.buffer,
+                    src_off: (src_l.start_offset() * esz) as u64,
+                    dst: dst.buffer,
+                    dst_off: (dst_offset * esz) as u64,
+                    size: (n * esz) as u64,
+                }],
+            )?;
+            Ok(true)
+        })
+        .map(|o| o.unwrap_or(false));
+    }
+    if esz == 2 && (dst_offset % 2 != 0 || (n % 2 != 0 && dst_offset + n != dst.numel)) {
+        return Ok(false);
+    }
+    let Some((dims, strides)) = collapse(src_l.dims(), &[src_l.stride()]) else {
+        return Ok(false);
+    };
+    let (key, src_fn, groups) = if esz == 4 {
+        (
+            "copy_strided_u32",
+            copy_strided_u32_source as fn() -> String,
+            groups_1d(dev, n),
+        )
+    } else {
+        (
+            "copy_strided_u16",
+            copy_strided_u16_source as fn() -> String,
+            groups_1d(dev, n.div_ceil(2)),
+        )
+    };
+    attempt(key, || {
+        let k = kernel(dev, key, 2, 16 + 48, src_fn)?;
+        let push = Push::new()
+            .u(n)
+            .u(dims.len())
+            .u(src_l.start_offset())
+            .u(dst_offset)
+            .arr(&dims, MAX_RANK)
+            .arr(&strides[0], MAX_RANK);
+        run(dev, &k, &[src, dst], &push.0, groups)?;
+        Ok(true)
+    })
+    .map(|o| o.unwrap_or(false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2228,4 +2359,165 @@ pub(crate) fn layer_norm(
         )?;
         Ok(out)
     })
+}
+
+/// Layout flavor for the Vulkan rotary embedding kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VulkanRopeKind {
+    Interleaved,
+    Halves,
+    Thd,
+}
+
+fn rope_source(kind: VulkanRopeKind) -> String {
+    let base_calc = match kind {
+        VulkanRopeKind::Interleaved | VulkanRopeKind::Halves => r#"
+        uint ti = rem % pc.t;
+        rem /= pc.t;
+        uint hi = rem % pc.h;
+        uint bi = rem / pc.h;
+        uint base = ((bi * pc.h + hi) * pc.t + ti) * d;"#,
+        VulkanRopeKind::Thd => r#"
+        uint hi = rem % pc.h;
+        rem /= pc.h;
+        uint ti = rem % pc.t;
+        uint bi = rem / pc.t;
+        uint base = ((bi * pc.t + ti) * pc.h + hi) * d;"#,
+    };
+    let pair_calc = match kind {
+        VulkanRopeKind::Interleaved => "uint i1 = base + 2u * di;\n        uint i2 = i1 + 1u;",
+        VulkanRopeKind::Halves | VulkanRopeKind::Thd => {
+            "uint i1 = base + di;\n        uint i2 = i1 + pc.d2;"
+        }
+    };
+    format!(
+        r#"#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer S {{ float src_b[]; }};
+layout(set = 0, binding = 1) readonly buffer C {{ float cos_b[]; }};
+layout(set = 0, binding = 2) readonly buffer Si {{ float sin_b[]; }};
+layout(set = 0, binding = 3) buffer O {{ float out_b[]; }};
+layout(push_constant, std430) uniform PC {{
+    uint b; uint h; uint t; uint d2;
+    uint src_off; uint cos_off; uint sin_off;
+    uint cos_stride_b; uint sin_stride_b;
+}} pc;
+void main() {{
+    uint n_pairs = pc.b * pc.h * pc.t * pc.d2;
+    uint d = pc.d2 * 2u;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint idx = gl_GlobalInvocationID.x; idx < n_pairs; idx += stride) {{
+        uint rem = idx;
+        uint di = rem % pc.d2;
+        rem /= pc.d2;{base_calc}
+        {pair_calc}
+        uint ci = pc.cos_off + bi * pc.cos_stride_b + ti * pc.d2 + di;
+        uint si = pc.sin_off + bi * pc.sin_stride_b + ti * pc.d2 + di;
+        float c = cos_b[ci];
+        float s = sin_b[si];
+        float x0 = src_b[pc.src_off + i1];
+        float x1 = src_b[pc.src_off + i2];
+        out_b[i1] = x0 * c - x1 * s;
+        out_b[i2] = x0 * s + x1 * c;
+    }}
+}}
+"#
+    )
+}
+
+pub(crate) fn rope(
+    src: &VulkanStorage,
+    l_src: &Layout,
+    cos: &VulkanStorage,
+    l_cos: &Layout,
+    sin: &VulkanStorage,
+    l_sin: &Layout,
+    kind: VulkanRopeKind,
+) -> Result<Option<VulkanStorage>> {
+    if src.dtype != DType::F32 || cos.dtype != DType::F32 || sin.dtype != DType::F32 {
+        return Ok(None);
+    }
+    let dev = &src.device;
+    let can_run = native_enabled(dev)
+        || (exec_mode() == ExecMode::Auto
+            && dev.ctx().native_ok.load(Ordering::Relaxed)
+            && NATIVE_OVERRIDE.load(Ordering::Relaxed) != 2
+            && env_native() != Some(false)
+            && super::qgpu::enabled(dev));
+    if !can_run {
+        return Ok(None);
+    }
+    if !l_src.is_contiguous() || !l_cos.is_contiguous() || !l_sin.is_contiguous() {
+        return Ok(None);
+    }
+    let (b, dim1, dim2, d) = l_src.shape().dims4()?;
+    let (h, t) = match kind {
+        VulkanRopeKind::Interleaved | VulkanRopeKind::Halves => (dim1, dim2),
+        VulkanRopeKind::Thd => (dim2, dim1),
+    };
+    if d % 2 != 0 {
+        return Ok(None);
+    }
+    let el = b * h * t * d;
+    if el == 0 {
+        return Ok(Some(dev.alloc_buffer(0, DType::F32)?));
+    }
+    if !fits_u32(span(l_src))
+        || !fits_u32(span(l_cos))
+        || !fits_u32(span(l_sin))
+        || !fits_u32(el)
+    {
+        return Ok(None);
+    }
+    let d2 = d / 2;
+    let unbatched_rope = l_cos.dims().len() == 3 && l_sin.dims().len() == 3;
+    let cos_stride_b = if unbatched_rope { t * d2 } else { 0 };
+    let sin_stride_b = if unbatched_rope { t * d2 } else { 0 };
+    let key = match kind {
+        VulkanRopeKind::Interleaved => "rope_f32_i",
+        VulkanRopeKind::Halves => "rope_f32_h",
+        VulkanRopeKind::Thd => "rope_f32_thd",
+    };
+    attempt(key, || {
+        let k = kernel(dev, key, 4, 36, || rope_source(kind))?;
+        let out = dev.alloc_buffer(el, DType::F32)?;
+        let n_pairs = b * h * t * d2;
+        let push = Push::new()
+            .u(b)
+            .u(h)
+            .u(t)
+            .u(d2)
+            .u(l_src.start_offset())
+            .u(l_cos.start_offset())
+            .u(l_sin.start_offset())
+            .u(cos_stride_b)
+            .u(sin_stride_b);
+        run(dev, &k, &[src, cos, sin, &out], &push.0, groups_1d(dev, n_pairs))?;
+        Ok(out)
+    })
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    fn validate_glsl(src: &str) {
+        use naga::front::glsl::{Frontend, Options};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+        let module = Frontend::default()
+            .parse(&Options::from(naga::ShaderStage::Compute), src)
+            .unwrap_or_else(|e| panic!("parse failed: {e:?}\n{src}"));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("validation failed: {e:?}"));
+    }
+
+    #[test]
+    fn copy_strided_and_rope_shaders_validate() {
+        validate_glsl(&copy_strided_u32_source());
+        validate_glsl(&copy_strided_u16_source());
+        validate_glsl(&rope_source(VulkanRopeKind::Interleaved));
+        validate_glsl(&rope_source(VulkanRopeKind::Halves));
+        validate_glsl(&rope_source(VulkanRopeKind::Thd));
+    }
 }

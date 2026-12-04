@@ -453,4 +453,209 @@ impl CudaStorage {
             },
         ))
     }
+
+    /// PR 1 Mode A on CUDA: 2-Stage Dense Bank Top-2 + Chan-Welford + CS Guard (`[M, 7]` U32 packed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_bank_top2_cs(
+        &self,
+        x_off: usize,
+        w: &Self,
+        w_off: usize,
+        bias: Option<(&Self, usize)>,
+        core_ids: Option<(&Self, usize)>,
+        mu_rest: Option<(&Self, usize)>,
+        w_rest_bound: f32,
+        b_rest_max: f32,
+        check_cs: bool,
+        guard_top2: bool,
+        m: usize,
+        v_valid: usize,
+        k: usize,
+    ) -> Result<Self> {
+        use crate::backend::BackendStorage;
+        let sfx = float_sfx(self.dtype())?;
+        let dev = &self.device;
+        // SAFETY: Stage 2 kernel writes all `m * 7` elements before returning.
+        let mut out_packed = unsafe { dev.alloc::<u32>((m * 7).max(1))? };
+
+        if m > 0 && v_valid > 0 && k > 0 {
+            let n_tiles = v_valid.div_ceil(lmh::LM_DECODE_BN as usize);
+            let ps_bytes = (m * n_tiles).max(1) * 7 * 4;
+            let f1 = dev.lm_head_func(&format!("lm_bank_top2_stage1_{sfx}"))?;
+            let f2 = dev.lm_head_func(&format!("lm_bank_top2_stage2_cs_{sfx}"))?;
+            let stream = dev.cuda_stream();
+
+            let mut ws = dev.workspaces();
+            let ps_p = ws.ensure(dev, "lm_head_parts", ps_bytes)?;
+
+            {
+                let (x_p, _g0) = dptr(self, x_off, &stream)?;
+                let (w_p, _g1) = dptr(w, w_off, &stream)?;
+                let (b_p, _g2) = match bias {
+                    Some((bs, off)) => {
+                        let (p, g) = dptr(bs, off, &stream)?;
+                        (p, Some(g))
+                    }
+                    None => (0u64, None),
+                };
+                let m32 = m as u32;
+                let v32 = v_valid as u32;
+                let k32 = k as u32;
+                let nt32 = n_tiles as u32;
+                let mut bld = f1.builder();
+                bld.arg(&x_p)
+                    .arg(&w_p)
+                    .arg(&b_p)
+                    .arg(&ps_p)
+                    .arg(&m32)
+                    .arg(&v32)
+                    .arg(&k32)
+                    .arg(&nt32);
+                let cfg = LaunchConfig {
+                    grid_dim: (n_tiles as u32, m.div_ceil(4) as u32, 1),
+                    block_dim: (LM_NT, 1, 1),
+                    shared_mem_bytes: lmh::bank_top2_stage1_smem_bytes(),
+                };
+                unsafe { bld.launch(cfg) }.w()?;
+            }
+
+            {
+                let (cid_p, _g2) = match core_ids {
+                    Some((cs, off)) => {
+                        let (p, g) = dptr(cs, off, &stream)?;
+                        (p, Some(g))
+                    }
+                    None => (0u64, None),
+                };
+                let (h_p, _g3) = dptr(self, x_off, &stream)?;
+                let (mu_p, _g4) = match mu_rest {
+                    Some((ms, off)) => {
+                        let (p, g) = dptr(ms, off, &stream)?;
+                        (p, Some(g))
+                    }
+                    None => (0u64, None),
+                };
+                let (op_p, _g5) = out_packed.device_ptr_mut(&stream);
+                let m32 = m as u32;
+                let nt32 = n_tiles as u32;
+                let v32 = v_valid as u32;
+                let k32 = k as u32;
+                let cs32 = u32::from(check_cs);
+                let gt32 = u32::from(guard_top2);
+                let mut bld = f2.builder();
+                bld.arg(&ps_p)
+                    .arg(&cid_p)
+                    .arg(&h_p)
+                    .arg(&mu_p)
+                    .arg(&w_rest_bound)
+                    .arg(&b_rest_max)
+                    .arg(&op_p)
+                    .arg(&m32)
+                    .arg(&nt32)
+                    .arg(&v32)
+                    .arg(&k32)
+                    .arg(&cs32)
+                    .arg(&gt32);
+                let cfg = LaunchConfig {
+                    grid_dim: (m as u32, 1, 1),
+                    block_dim: (LM_NT, 1, 1),
+                    shared_mem_bytes: lmh::bank_top2_stage2_smem_bytes(),
+                };
+                unsafe { bld.launch(cfg) }.w()?;
+            }
+        }
+
+        Ok(CudaStorage {
+            slice: CudaStorageSlice::U32(out_packed),
+            device: dev.clone(),
+        })
+    }
+
+    /// PR 1 Mode B on CUDA: 1-Stage Sub-Logits Bank Top-2 + Chan-Welford + CS Guard (`[M, 7]` U32 packed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn logits_bank_top2_cs(
+        &self,
+        logits_off: usize,
+        logits_row_stride: usize,
+        core_ids: Option<(&Self, usize)>,
+        hidden: Option<(&Self, usize)>,
+        mu_rest: Option<(&Self, usize)>,
+        w_rest_bound: f32,
+        b_rest_max: f32,
+        check_cs: bool,
+        guard_top2: bool,
+        m: usize,
+        v_valid: usize,
+        k: usize,
+    ) -> Result<Self> {
+        use crate::backend::BackendStorage;
+        let l_sfx = float_sfx(self.dtype())?;
+        let h_sfx = match hidden {
+            Some((h, _)) => float_sfx(h.dtype())?,
+            None => l_sfx,
+        };
+        let fn_name = format!("lm_bank_top2_cs_logits_{l_sfx}_{h_sfx}");
+        let dev = &self.device;
+        // SAFETY: kernel writes all `m * 7` elements before returning.
+        let mut out_packed = unsafe { dev.alloc::<u32>((m * 7).max(1))? };
+
+        if m > 0 && v_valid > 0 {
+            let func = dev.lm_head_func(&fn_name)?;
+            let stream = dev.cuda_stream();
+            let (l_p, _g0) = dptr(self, logits_off, &stream)?;
+            let (cid_p, _g1) = match core_ids {
+                Some((cs, off)) => {
+                    let (p, g) = dptr(cs, off, &stream)?;
+                    (p, Some(g))
+                }
+                None => (0u64, None),
+            };
+            let (h_p, _g2) = match hidden {
+                Some((hs, off)) => {
+                    let (p, g) = dptr(hs, off, &stream)?;
+                    (p, Some(g))
+                }
+                None => (0u64, None),
+            };
+            let (mu_p, _g3) = match mu_rest {
+                Some((ms, off)) => {
+                    let (p, g) = dptr(ms, off, &stream)?;
+                    (p, Some(g))
+                }
+                None => (0u64, None),
+            };
+            let (op_p, _g4) = out_packed.device_ptr_mut(&stream);
+            let stride64 = logits_row_stride as u64;
+            let m32 = m as u32;
+            let v32 = v_valid as u32;
+            let k32 = k as u32;
+            let cs32 = u32::from(check_cs && hidden.is_some());
+            let gt32 = u32::from(guard_top2);
+            let mut bld = func.builder();
+            bld.arg(&l_p)
+                .arg(&stride64)
+                .arg(&cid_p)
+                .arg(&h_p)
+                .arg(&mu_p)
+                .arg(&w_rest_bound)
+                .arg(&b_rest_max)
+                .arg(&op_p)
+                .arg(&m32)
+                .arg(&v32)
+                .arg(&k32)
+                .arg(&cs32)
+                .arg(&gt32);
+            let cfg = LaunchConfig {
+                grid_dim: (m as u32, 1, 1),
+                block_dim: (LM_NT, 1, 1),
+                shared_mem_bytes: lmh::bank_top2_stage2_smem_bytes(),
+            };
+            unsafe { bld.launch(cfg) }.w()?;
+        }
+
+        Ok(CudaStorage {
+            slice: CudaStorageSlice::U32(out_packed),
+            device: dev.clone(),
+        })
+    }
 }

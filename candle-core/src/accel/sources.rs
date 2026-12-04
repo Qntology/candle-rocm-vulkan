@@ -143,6 +143,11 @@ pub fn lm_head_argmax_cuda_source() -> String {
     super::lm_head::lm_head_argmax_cuda_source()
 }
 
+/// NVRTC source of the NLP-NMS segment pooling & bidirectional DWConv1D kernels.
+pub fn nlp_nms_cuda_source() -> String {
+    super::nlp_nms::nlp_nms_cuda_source()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

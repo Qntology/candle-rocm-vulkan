@@ -324,3 +324,127 @@ fn softmax_rmsnorm_offset_views() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn rope_copy_strided_and_mixed_nt_gemm() -> Result<()> {
+    with_modes(|dev| {
+        // Test RoPE (contiguous halves, interleaved, thd) with 2D & 3D cos/sin on GPU.
+        let (b, h, t, d) = (2usize, 3usize, 5usize, 16usize);
+        let x4 = randn(&[b, h, t, d], DType::F32)?;
+        let x_thd = randn(&[b, t, h, d], DType::F32)?;
+        let cos2 = randn(&[t, d / 2], DType::F32)?;
+        let sin2 = randn(&[t, d / 2], DType::F32)?;
+        let cos3 = randn(&[b, t, d / 2], DType::F32)?;
+        let sin3 = randn(&[b, t, d / 2], DType::F32)?;
+
+        let x4_v = x4.to_device(dev)?;
+        let x_thd_v = x_thd.to_device(dev)?;
+        let cos2_v = cos2.to_device(dev)?;
+        let sin2_v = sin2.to_device(dev)?;
+        let cos3_v = cos3.to_device(dev)?;
+        let sin3_v = sin3.to_device(dev)?;
+
+        let before = shaders::native_exec_count();
+        assert_close(
+            &candle_nn::rotary_emb::rope(&x4_v, &cos2_v, &sin2_v)?,
+            &candle_nn::rotary_emb::rope(&x4, &cos2, &sin2)?,
+            "rope 2d",
+        )?;
+        assert_close(
+            &candle_nn::rotary_emb::rope_i(&x4_v, &cos3_v, &sin3_v)?,
+            &candle_nn::rotary_emb::rope_i(&x4, &cos3, &sin3)?,
+            "rope_i 3d",
+        )?;
+        assert_close(
+            &candle_nn::rotary_emb::rope_thd(&x_thd_v, &cos2_v, &sin2_v)?,
+            &candle_nn::rotary_emb::rope_thd(&x_thd, &cos2, &sin2)?,
+            "rope_thd 2d",
+        )?;
+        if shaders::native_enabled(&match dev {
+            Device::Vulkan(v) => v.clone(),
+            _ => unreachable!(),
+        }) {
+            assert!(
+                shaders::native_exec_count() > before,
+                "rope must execute native GPU kernels when native mode is active"
+            );
+        }
+
+        // Test strided copy (permute, transpose, narrow) for F32, F16, BF16.
+        for dt in [DType::F32, DType::F16, DType::BF16] {
+            let s = randn(&[2, 5, 4, 8], dt)?;
+            let sv = s.to_device(dev)?;
+            let p_c = s.permute((0, 2, 1, 3))?.contiguous()?;
+            let p_v = sv.permute((0, 2, 1, 3))?.contiguous()?;
+            assert_close(&p_v, &p_c, &format!("permute contiguous {dt:?}"))?;
+            let n_c = s.narrow(1, 1, 3)?.contiguous()?;
+            let n_v = sv.narrow(1, 1, 3)?.contiguous()?;
+            assert_close(&n_v, &n_c, &format!("narrow contiguous {dt:?}"))?;
+        }
+
+        // Test coalesced NT (scalar + vec4 64x64 + vec4 128x128) & mixed F32 x (BF16/F16) with non-aligned M, N.
+        // Shapes exceed 2*m*n*k >= 2^22 and 256 KiB weight / multiple uses to hit qgpu::dense_matmul.
+        for (m, n, k, dt) in [
+            (71usize, 131usize, 256usize, DType::BF16),
+            (65usize, 129usize, 256usize, DType::F16),
+            (65usize, 130usize, 130usize, DType::F32),
+            (192usize, 256usize, 128usize, DType::BF16),
+            (130usize, 132usize, 128usize, DType::BF16),
+            (130usize, 132usize, 128usize, DType::F16),
+            (130usize, 132usize, 128usize, DType::F32),
+        ] {
+            let lhs = randn(&[m, k], DType::F32)?;
+            let rhs_t = randn(&[n, k], dt)?;
+            let expected = lhs.matmul(&rhs_t.to_dtype(DType::F32)?.t()?)?;
+            let lhs_v = lhs.to_device(dev)?;
+            let rhs_tv = rhs_t.to_device(dev)?.t()?;
+            let _ = lhs_v.matmul(&rhs_tv)?;
+            let got = lhs_v.matmul(&rhs_tv)?;
+            assert!(got.device().is_vulkan());
+            let diff = (got.to_device(&Device::Cpu)? - &expected)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            let tol = if dt == DType::F32 { 1e-3 } else { 0.2 };
+            assert!(diff <= tol, "mixed/nt matmul ({m},{n},{k},{dt:?}) max diff {diff} > {tol}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn quant_gemm_m32_and_q8_128_match_cpu() -> Result<()> {
+    use candle::quantized::{GgmlDType, QMatMul, QTensor};
+    use candle::Module;
+    with_modes(|dev| {
+        let cases: &[(&[usize], usize, usize, &[GgmlDType])] = &[
+            (&[16, 32, 64, 130, 192], 192, 256, &[GgmlDType::Q8_0]),
+            (&[16, 32, 68], 128, 256, &[GgmlDType::Q4K, GgmlDType::Q5K, GgmlDType::Q6K]),
+        ];
+        for &(ms, n, k, dtypes) in cases {
+            let w_cpu = randn(&[n, k], DType::F32)?;
+            for &dt in dtypes {
+                let qt_cpu = QTensor::quantize(&w_cpu, dt)?;
+                let w_deq_t = qt_cpu.dequantize(&Device::Cpu)?.t()?.contiguous()?;
+                let qt_gpu = QTensor::quantize_onto(&w_cpu, dt, dev)?;
+                let qm_gpu = QMatMul::from_qtensor(qt_gpu)?;
+                for &m in ms {
+                    let x_cpu = randn(&[m, k], DType::F32)?;
+                    let expected = x_cpu.matmul(&w_deq_t)?;
+                    let x_gpu = x_cpu.to_device(dev)?;
+                    let got = qm_gpu.forward(&x_gpu)?;
+                    assert!(got.device().is_vulkan(), "{dt:?} ({m},{n},{k}) left vulkan");
+                    let got_cpu = got.to_device(&Device::Cpu)?;
+                    let num = (&got_cpu - &expected)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
+                    let den = expected.sqr()?.sum_all()?.to_scalar::<f32>()?.max(1e-12);
+                    let rel = (num / den).sqrt();
+                    assert!(
+                        rel < 1e-4,
+                        "quant matmul {dt:?} ({m},{n},{k}) rel_err={rel}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+}

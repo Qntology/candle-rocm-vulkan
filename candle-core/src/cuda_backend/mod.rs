@@ -21,6 +21,7 @@ mod device;
 mod error;
 mod fp8_cast;
 mod lm_head;
+mod nlp_nms;
 pub mod offload;
 mod utils;
 mod vis_ops;

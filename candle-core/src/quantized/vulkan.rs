@@ -119,6 +119,10 @@ impl QVulkanStorage {
     pub fn is_on_gpu(&self) -> bool {
         self.gpu.is_some()
     }
+
+    pub(crate) fn gpu_quant(&self) -> Option<&GpuQuant> {
+        self.gpu.as_ref()
+    }
     pub fn zeros(device: &VulkanDevice, elem_count: usize, dtype: GgmlDType) -> Result<Self> {
         let bytes = elem_count / dtype.block_size() * dtype.type_size();
         let mut data = device.alloc_buffer(bytes, DType::U8)?;

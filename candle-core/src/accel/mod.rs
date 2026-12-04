@@ -14,6 +14,7 @@ pub mod decoder_ops;
 pub mod delta;
 pub mod formats;
 pub mod lm_head;
+pub mod nlp_nms;
 pub mod profile;
 pub mod sources;
 pub mod turbo;

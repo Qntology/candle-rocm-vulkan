@@ -259,6 +259,34 @@ impl candle::CustomOp3 for RotaryEmbI {
         let out = s1.rope(l1, s2, l2, s3, l3, candle::rocm::RopeKind::Interleaved)?;
         Ok((out, l1.shape().clone()))
     }
+
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::too_many_arguments)]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if let Some(out) = s1.rope(
+            l1,
+            s2,
+            l2,
+            s3,
+            l3,
+            candle::vulkan_backend::VulkanRopeKind::Interleaved,
+        )? {
+            return Ok((out, l1.shape().clone()));
+        }
+        let (out, shape) = s1.with_cpu_view(|c1| {
+            s2.with_cpu_view(|c2| s3.with_cpu_view(|c3| self.cpu_fwd(c1, l1, c2, l2, c3, l3)))
+        })?;
+        use candle::backend::{BackendDevice, BackendStorage};
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
+    }
 }
 
 fn rope_check_cs(cs: &Tensor, b_sz: usize) -> Result<(usize, usize)> {
@@ -580,6 +608,29 @@ impl candle::CustomOp3 for RotaryEmb {
         let out = s1.rope(l1, s2, l2, s3, l3, candle::rocm::RopeKind::Halves)?;
         Ok((out, l1.shape().clone()))
     }
+
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::too_many_arguments)]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if let Some(out) =
+            s1.rope(l1, s2, l2, s3, l3, candle::vulkan_backend::VulkanRopeKind::Halves)?
+        {
+            return Ok((out, l1.shape().clone()));
+        }
+        let (out, shape) = s1.with_cpu_view(|c1| {
+            s2.with_cpu_view(|c2| s3.with_cpu_view(|c3| self.cpu_fwd(c1, l1, c2, l2, c3, l3)))
+        })?;
+        use candle::backend::{BackendDevice, BackendStorage};
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
+    }
 }
 
 pub fn rope(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
@@ -869,6 +920,29 @@ impl candle::CustomOp3 for RotaryEmbThd {
     ) -> Result<(candle::RocmStorage, Shape)> {
         let out = s1.rope(l1, s2, l2, s3, l3, candle::rocm::RopeKind::Thd)?;
         Ok((out, l1.shape().clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::too_many_arguments)]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if let Some(out) =
+            s1.rope(l1, s2, l2, s3, l3, candle::vulkan_backend::VulkanRopeKind::Thd)?
+        {
+            return Ok((out, l1.shape().clone()));
+        }
+        let (out, shape) = s1.with_cpu_view(|c1| {
+            s2.with_cpu_view(|c2| s3.with_cpu_view(|c3| self.cpu_fwd(c1, l1, c2, l2, c3, l3)))
+        })?;
+        use candle::backend::{BackendDevice, BackendStorage};
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 }
 

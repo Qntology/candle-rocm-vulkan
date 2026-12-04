@@ -1154,7 +1154,14 @@ impl Storage {
         rhs_layout: &Layout,
     ) -> Result<Self> {
         self.same_device(rhs, "matmul")?;
-        self.same_dtype(rhs, "matmul")?;
+        let vulkan_mixed_f32_p16 = matches!(
+            (self, rhs),
+            (Self::Vulkan(l), Self::Vulkan(r))
+                if l.dtype() == DType::F32 && matches!(r.dtype(), DType::BF16 | DType::F16)
+        );
+        if !vulkan_mixed_f32_p16 {
+            self.same_dtype(rhs, "matmul")?;
+        }
         match (self, rhs) {
             (Self::Cpu(lhs), Self::Cpu(rhs)) => {
                 let storage = lhs.matmul(rhs, bmnk, lhs_layout, rhs_layout)?;

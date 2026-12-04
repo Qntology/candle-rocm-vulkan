@@ -28,6 +28,8 @@ pub enum Module {
     Sort,
     /// Dedicated Vision Encoder fused ops (`vis_ops.hip`).
     VisOps,
+    /// Stanza synthetic distillation NLP-NMS kernels (`nlp_nms_ops.hip`).
+    NlpNmsOps,
     /// Ternary Bonsai Q2_0_G128 + signed Block-128 FWHT (`bonsai.hip`).
     Bonsai,
 }
@@ -50,6 +52,7 @@ pub const LM_HEAD_ARGMAX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lm_h
 pub const W8A16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/w8a16.co"));
 pub const SORT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sort.co"));
 pub const VIS_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vis_ops.co"));
+pub const NLP_NMS_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nlp_nms_ops.co"));
 pub const BONSAI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bonsai.co"));
 
 /// GPU architectures the embedded code objects were built for.
@@ -69,7 +72,7 @@ pub fn compiled_for(arch: &str) -> bool {
 }
 
 impl Module {
-    pub const ALL: [Module; 19] = [
+    pub const ALL: [Module; 20] = [
         Module::Unary,
         Module::Binary,
         Module::Cast,
@@ -88,6 +91,7 @@ impl Module {
         Module::W8A16,
         Module::Sort,
         Module::VisOps,
+        Module::NlpNmsOps,
         Module::Bonsai,
     ];
 
@@ -115,6 +119,7 @@ impl Module {
             Module::W8A16 => "w8a16",
             Module::Sort => "sort",
             Module::VisOps => "vis_ops",
+            Module::NlpNmsOps => "nlp_nms_ops",
             Module::Bonsai => "bonsai",
         }
     }
@@ -139,6 +144,7 @@ impl Module {
             Module::W8A16 => W8A16,
             Module::Sort => SORT,
             Module::VisOps => VIS_OPS,
+            Module::NlpNmsOps => NLP_NMS_OPS,
             Module::Bonsai => BONSAI,
         }
     }

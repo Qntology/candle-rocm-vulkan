@@ -8,6 +8,7 @@ mod delta_rule;
 mod device;
 pub mod kernels;
 mod lm_head;
+mod nlp_nms;
 pub mod offload;
 mod storage;
 pub mod utils;
