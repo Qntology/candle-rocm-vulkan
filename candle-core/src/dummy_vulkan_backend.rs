@@ -4,6 +4,13 @@
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, DType, Error, Layout, Result, Shape};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VulkanRopeKind {
+    Interleaved,
+    Halves,
+    Thd,
+}
+
 #[derive(Debug, Clone)]
 pub struct VulkanDevice;
 
@@ -59,6 +66,18 @@ impl VulkanStorage {
         _: &Self,
         _: &Layout,
         _: f32,
+    ) -> Result<Option<Self>> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+
+    pub fn rope(
+        &self,
+        _: &Layout,
+        _: &Self,
+        _: &Layout,
+        _: &Self,
+        _: &Layout,
+        _: VulkanRopeKind,
     ) -> Result<Option<Self>> {
         Err(Error::NotCompiledWithVulkanSupport)
     }

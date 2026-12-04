@@ -79,6 +79,65 @@ pub fn stage2_smem_bytes() -> u32 {
     4 * LM_NT * 4 // [s_val][s_idx][s_xx][s_xm] = 4 KiB
 }
 
+/// Shared memory bytes for PR 1 Bank Top-2 Stage 1 (`lm_bank_top2_stage1_*`).
+pub fn bank_top2_stage1_smem_bytes() -> u32 {
+    (4 * LM_DECODE_BN + LM_NT) * 4 // tile_val[128] + red[256] = 1.5 KiB
+}
+
+/// Shared memory bytes for PR 1 Bank Top-2 Stage 2 and 1-Stage (`9 * 256 * 4 = 9 KiB`).
+pub fn bank_top2_stage2_smem_bytes() -> u32 {
+    9 * LM_NT * 4
+}
+
+/// Unpacked PR 1 Bank Top-2 + Chan-Welford + CS Guard statistics for one row (`7 * 4 = 28 B` on wire).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BankTop2Row {
+    pub top1_id: u32,
+    pub top1_val: f32,
+    pub top2_id: u32,
+    pub top2_val: f32,
+    pub mean: f32,
+    pub sd: f32,
+    pub rescue_cold: bool,
+}
+
+#[inline]
+pub fn pack_bank_top2_row(row: &BankTop2Row) -> [u32; 7] {
+    [
+        row.top1_id,
+        row.top1_val.to_bits(),
+        row.top2_id,
+        row.top2_val.to_bits(),
+        row.mean.to_bits(),
+        row.sd.to_bits(),
+        u32::from(row.rescue_cold),
+    ]
+}
+
+pub fn unpack_bank_top2_u32(packed: &[u32]) -> crate::Result<Vec<BankTop2Row>> {
+    if !packed.len().is_multiple_of(7) {
+        crate::bail!(
+            "unpack_bank_top2_u32: length {} is not a multiple of 7",
+            packed.len()
+        );
+    }
+    let m = packed.len() / 7;
+    let mut out = Vec::with_capacity(m);
+    for row in 0..m {
+        let base = row * 7;
+        out.push(BankTop2Row {
+            top1_id: packed[base],
+            top1_val: f32::from_bits(packed[base + 1]),
+            top2_id: packed[base + 2],
+            top2_val: f32::from_bits(packed[base + 3]),
+            mean: f32::from_bits(packed[base + 4]),
+            sd: f32::from_bits(packed[base + 5]),
+            rescue_cold: packed[base + 6] != 0,
+        });
+    }
+    Ok(out)
+}
+
 /// Complete NVRTC CUDA source of the `candle_lm_head_argmax` module.
 pub fn lm_head_argmax_cuda_source() -> String {
     format!(
@@ -213,6 +272,181 @@ pub fn cpu_logits_argmax_cs_f32(
         }
     }
     (out_ids, out_vals, out_rescue)
+}
+
+#[derive(Clone, Copy)]
+struct CpuTop2Stats {
+    v1: f32,
+    i1: u32,
+    v2: f32,
+    i2: u32,
+    mean: f64,
+    m2: f64,
+    cnt: usize,
+}
+
+impl CpuTop2Stats {
+    fn empty() -> Self {
+        Self {
+            v1: f32::NEG_INFINITY,
+            i1: u32::MAX,
+            v2: f32::NEG_INFINITY,
+            i2: u32::MAX,
+            mean: 0.0,
+            m2: 0.0,
+            cnt: 0,
+        }
+    }
+
+    fn push(&mut self, val: f32, idx: u32) {
+        if better_argmax(val, idx, self.v1, self.i1) {
+            self.v2 = self.v1;
+            self.i2 = self.i1;
+            self.v1 = val;
+            self.i1 = idx;
+        } else if idx != self.i1 && better_argmax(val, idx, self.v2, self.i2) {
+            self.v2 = val;
+            self.i2 = idx;
+        }
+        self.cnt += 1;
+        let vf = val as f64;
+        let delta = vf - self.mean;
+        self.mean += delta / (self.cnt as f64);
+        self.m2 += delta * (vf - self.mean);
+    }
+
+    fn finish(
+        self,
+        core_ids: Option<&[u32]>,
+        upper: Option<f32>,
+        guard_top2: bool,
+    ) -> BankTop2Row {
+        let remap = |idx: u32| match core_ids {
+            Some(c) if (idx as usize) < c.len() => c[idx as usize],
+            _ => idx,
+        };
+        let mean = if self.cnt > 0 { self.mean as f32 } else { 0.0 };
+        let sd = if self.cnt > 0 {
+            ((self.m2 / (self.cnt as f64)).max(0.0).sqrt()) as f32
+        } else {
+            0.0
+        };
+        let rescue_cold = match upper {
+            Some(u) if self.cnt > 0 => {
+                let cmp_v = if guard_top2 && self.cnt >= 2 {
+                    self.v2
+                } else {
+                    self.v1
+                };
+                cmp_v < u
+            }
+            _ => false,
+        };
+        BankTop2Row {
+            top1_id: remap(self.i1),
+            top1_val: self.v1,
+            top2_id: remap(self.i2),
+            top2_val: self.v2,
+            mean,
+            sd,
+            rescue_cold,
+        }
+    }
+}
+
+/// CPU FP32 oracle for PR 1 Mode A `fused_bank_top2_cs`.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_fused_bank_top2_cs_f32(
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    core_ids: Option<&[u32]>,
+    mu_rest: Option<&[f32]>,
+    w_rest_bound: f32,
+    b_rest_max: f32,
+    check_cs: bool,
+    guard_top2: bool,
+    m: usize,
+    v_valid: usize,
+    k: usize,
+) -> Vec<BankTop2Row> {
+    let mut rows = Vec::with_capacity(m);
+    for row in 0..m {
+        let xr = &x[row * k..(row + 1) * k];
+        let mut st = CpuTop2Stats::empty();
+        for n in 0..v_valid {
+            let wn = &w[n * k..(n + 1) * k];
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                acc = xr[kk].mul_add(wn[kk], acc);
+            }
+            if let Some(b) = bias {
+                acc += b[n];
+            }
+            st.push(acc, n as u32);
+        }
+        let upper = if check_cs {
+            let mut xx = 0.0f32;
+            let mut xm = 0.0f32;
+            for kk in 0..k {
+                let hv = xr[kk];
+                xx = hv.mul_add(hv, xx);
+                if let Some(mu) = mu_rest {
+                    xm = hv.mul_add(mu[kk], xm);
+                }
+            }
+            Some(xx.sqrt().mul_add(w_rest_bound, xm) + b_rest_max)
+        } else {
+            None
+        };
+        rows.push(st.finish(core_ids, upper, guard_top2));
+    }
+    rows
+}
+
+/// CPU FP32 oracle for PR 1 Mode B `logits_bank_top2_cs`.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_logits_bank_top2_cs_f32(
+    sub_logits: &[f32],
+    logits_row_stride: usize,
+    core_ids: Option<&[u32]>,
+    hidden: Option<&[f32]>,
+    mu_rest: Option<&[f32]>,
+    w_rest_bound: f32,
+    b_rest_max: f32,
+    check_cs: bool,
+    guard_top2: bool,
+    m: usize,
+    v_valid: usize,
+    k: usize,
+) -> Vec<BankTop2Row> {
+    let mut rows = Vec::with_capacity(m);
+    for row in 0..m {
+        let lr = &sub_logits[row * logits_row_stride..row * logits_row_stride + v_valid];
+        let mut st = CpuTop2Stats::empty();
+        for (j, &v) in lr.iter().enumerate() {
+            st.push(v, j as u32);
+        }
+        let upper = if check_cs {
+            hidden.map(|h| {
+                let hr = &h[row * k..(row + 1) * k];
+                let mut xx = 0.0f32;
+                let mut xm = 0.0f32;
+                for kk in 0..k {
+                    let hv = hr[kk];
+                    xx = hv.mul_add(hv, xx);
+                    if let Some(mu) = mu_rest {
+                        xm = hv.mul_add(mu[kk], xm);
+                    }
+                }
+                xx.sqrt().mul_add(w_rest_bound, xm) + b_rest_max
+            })
+        } else {
+            None
+        };
+        rows.push(st.finish(core_ids, upper, guard_top2));
+    }
+    rows
 }
 
 #[cfg(test)]

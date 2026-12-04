@@ -23,9 +23,11 @@ mod accel;
 pub(crate) mod decoder_ops;
 pub(crate) mod delta_rule;
 mod lm_head;
+pub(crate) mod nlp_nms;
 pub(crate) mod nvfp;
 pub(crate) mod qgpu;
 pub mod shaders;
+pub use shaders::VulkanRopeKind;
 
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
@@ -59,13 +61,26 @@ pub(crate) struct Limits {
     pub compute_units_est: usize,
 }
 
+struct VulkanInstance {
+    #[allow(dead_code)]
+    entry: ash::Entry,
+    instance: ash::Instance,
+}
+
+unsafe impl Send for VulkanInstance {}
+unsafe impl Sync for VulkanInstance {}
+
+impl Drop for VulkanInstance {
+    fn drop(&mut self) {
+        unsafe { self.instance.destroy_instance(None) };
+    }
+}
+
 /// One Vulkan logical device with its queue, kernel cache and allocator state.
 pub(crate) struct VulkanContext {
     /// Monotonically unique identifier for this logical device context (never reused after drop).
     pub(crate) ctx_id: u64,
-    #[allow(dead_code)]
-    entry: ash::Entry,
-    instance: ash::Instance,
+    shared: Arc<VulkanInstance>,
     physical: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
@@ -117,6 +132,13 @@ pub(crate) struct VulkanContext {
     /// tensor memory is device local.
     default_native: bool,
     pub(crate) gpu: qgpu::GpuState,
+}
+
+impl VulkanContext {
+    #[inline]
+    pub(crate) fn instance(&self) -> &ash::Instance {
+        &self.shared.instance
+    }
 }
 
 unsafe impl Send for VulkanContext {}
@@ -344,7 +366,6 @@ impl Drop for VulkanContext {
                 exec.destroy(&self.device);
             }
             self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
         }
     }
 }
@@ -447,6 +468,59 @@ fn create_instance(entry: &ash::Entry) -> Result<ash::Instance> {
         .map_err(|e| Error::Msg(format!("vulkan: create_instance failed: {e:?}")))
 }
 
+fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            !(v.is_empty() || v == "0" || v == "false" || v == "off" || v == "no")
+        })
+        .unwrap_or(false)
+}
+
+fn shared_instance() -> Result<Arc<VulkanInstance>> {
+    static FAST: OnceLock<Arc<VulkanInstance>> = OnceLock::new();
+    static INIT_LOCK: Mutex<Option<Arc<VulkanInstance>>> = Mutex::new(None);
+    if let Some(inst) = FAST.get() {
+        return Ok(inst.clone());
+    }
+    let mut guard = INIT_LOCK
+        .lock()
+        .map_err(|_| Error::Msg("vulkan: instance lock poisoned".into()))?;
+    if let Some(inst) = guard.as_ref() {
+        return Ok(inst.clone());
+    }
+    #[cfg(target_os = "windows")]
+    let suppressed_dzn = {
+        let suppress = std::env::var_os("VK_LOADER_DRIVERS_DISABLE").is_none()
+            && !env_is_truthy("CANDLE_VULKAN_ALLOW_CPU")
+            && !env_is_truthy("CANDLE_VULKAN_ALLOW_DZN");
+        if suppress {
+            std::env::set_var("VK_LOADER_DRIVERS_DISABLE", "*dzn*");
+        }
+        suppress
+    };
+    #[cfg(not(target_os = "windows"))]
+    let suppressed_dzn = false;
+
+    let mut entry = load_entry()?;
+    let mut instance = create_instance(&entry)?;
+    if suppressed_dzn {
+        let usable = sorted_physical_devices(&instance)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if !usable {
+            unsafe { instance.destroy_instance(None) };
+            std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+            entry = load_entry()?;
+            instance = create_instance(&entry)?;
+        }
+    }
+    let shared = Arc::new(VulkanInstance { entry, instance });
+    *guard = Some(shared.clone());
+    let _ = FAST.set(shared.clone());
+    Ok(shared)
+}
+
 fn device_type_rank(t: vk::PhysicalDeviceType) -> u32 {
     match t {
         vk::PhysicalDeviceType::DISCRETE_GPU => 0,
@@ -458,15 +532,19 @@ fn device_type_rank(t: vk::PhysicalDeviceType) -> u32 {
     }
 }
 
+fn is_emulated_device(name_lower: &str) -> bool {
+    name_lower.contains("dzn")
+        || name_lower.contains("direct3d12")
+        || name_lower.contains("microsoft")
+        || name_lower.contains("llvmpipe")
+        || name_lower.contains("lavapipe")
+        || name_lower.contains("swiftshader")
+}
+
 fn sorted_physical_devices(instance: &ash::Instance) -> Result<Vec<vk::PhysicalDevice>> {
     let list = unsafe { instance.enumerate_physical_devices() }
         .map_err(|e| Error::Msg(format!("vulkan: enumerate_physical_devices failed: {e:?}")))?;
-    let allow_cpu = std::env::var("CANDLE_VULKAN_ALLOW_CPU")
-        .map(|v| {
-            let v = v.trim().to_ascii_lowercase();
-            !(v.is_empty() || v == "0" || v == "false" || v == "off" || v == "no")
-        })
-        .unwrap_or(false);
+    let allow_cpu = env_is_truthy("CANDLE_VULKAN_ALLOW_CPU");
     let mut ranked = Vec::with_capacity(list.len());
     for (i, p) in list.into_iter().enumerate() {
         let props = unsafe { instance.get_physical_device_properties(p) };
@@ -494,6 +572,7 @@ fn sorted_physical_devices(instance: &ash::Instance) -> Result<Vec<vk::PhysicalD
             .map(|s| s.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         ranked.push((
+            is_emulated_device(&name),
             device_type_rank(props.device_type),
             std::cmp::Reverse(vram),
             i,
@@ -501,26 +580,23 @@ fn sorted_physical_devices(instance: &ash::Instance) -> Result<Vec<vk::PhysicalD
             name,
         ));
     }
-    ranked.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    ranked.sort_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
     if let Ok(want) = std::env::var("CANDLE_VULKAN_DEVICE") {
         let want = want.trim().to_lowercase();
         if !want.is_empty() {
-            if let Some(pos) = ranked.iter().position(|r| r.4.contains(&want)) {
+            if let Some(pos) = ranked.iter().position(|r| r.5.contains(&want)) {
                 let r = ranked.remove(pos);
                 ranked.insert(0, r);
             }
         }
     }
-    Ok(ranked.into_iter().map(|r| r.3).collect())
+    Ok(ranked.into_iter().map(|r| r.4).collect())
 }
 
 /// Number of Vulkan devices usable as candle devices.
 pub fn device_count() -> Result<usize> {
-    let entry = load_entry()?;
-    let instance = create_instance(&entry)?;
-    let res = sorted_physical_devices(&instance).map(|v| v.len());
-    unsafe { instance.destroy_instance(None) };
-    res
+    let shared = shared_instance()?;
+    sorted_physical_devices(&shared.instance).map(|v| v.len())
 }
 
 /// Orders the host visible + coherent memory types: cached memory first (fast
@@ -557,23 +633,18 @@ fn memory_type_order(props: &vk::PhysicalDeviceMemoryProperties) -> Vec<u32> {
 }
 
 fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
-    let entry = load_entry()?;
-    let instance = create_instance(&entry)?;
-    let destroy_instance = |instance: &ash::Instance| unsafe { instance.destroy_instance(None) };
+    let shared = shared_instance()?;
+    let instance = &shared.instance;
 
-    let physical = match sorted_physical_devices(&instance) {
+    let physical = match sorted_physical_devices(instance) {
         Ok(list) if gpu_id < list.len() => list[gpu_id],
         Ok(list) => {
-            destroy_instance(&instance);
             return Err(Error::Msg(format!(
                 "vulkan: gpu_id {gpu_id} out of range ({} usable device(s))",
                 list.len()
             )));
         }
-        Err(e) => {
-            destroy_instance(&instance);
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
 
     let props = unsafe { instance.get_physical_device_properties(physical) };
@@ -608,7 +679,6 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
     let queue_family = match picked {
         Some(i) => i as u32,
         None => {
-            destroy_instance(&instance);
             return Err(Error::Msg(format!(
                 "vulkan: device {name} has no compute queue"
             )));
@@ -643,7 +713,6 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
     let device = match unsafe { instance.create_device(physical, &device_create_info, None) } {
         Ok(d) => d,
         Err(e) => {
-            destroy_instance(&instance);
             return Err(Error::Msg(format!(
                 "vulkan: create_device on {name} failed: {e:?}"
             )));
@@ -657,7 +726,6 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
         unsafe {
             device.destroy_device(None);
         }
-        destroy_instance(&instance);
         return Err(Error::Msg(format!(
             "vulkan: {name} exposes no HOST_VISIBLE|HOST_COHERENT memory type"
         )));
@@ -673,7 +741,6 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
             unsafe {
                 device.destroy_device(None);
             }
-            destroy_instance(&instance);
             return Err(e);
         }
     };
@@ -756,8 +823,7 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
     use rand::SeedableRng;
     Ok(VulkanContext {
         ctx_id: NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed),
-        entry,
-        instance,
+        shared,
         physical,
         device,
         queue,
@@ -878,7 +944,7 @@ impl VulkanDevice {
             let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
             let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
             unsafe {
-                ctx.instance
+                ctx.instance()
                     .get_physical_device_memory_properties2(ctx.physical, &mut props2)
             };
             let b = budget.heap_budget[heap] as usize;
@@ -1579,6 +1645,20 @@ impl VulkanStorage {
         shaders::layer_norm(self, layout, alpha, alpha_l, beta, beta_l, eps)
     }
 
+    /// Rotary position embedding (`RoPE`) with the GPU kernel, `None` when the
+    /// kernel does not apply.
+    pub fn rope(
+        &self,
+        l_src: &Layout,
+        cos: &Self,
+        l_cos: &Layout,
+        sin: &Self,
+        l_sin: &Layout,
+        kind: VulkanRopeKind,
+    ) -> Result<Option<Self>> {
+        shaders::rope(self, l_src, cos, l_cos, sin, l_sin, kind)
+    }
+
     /// Runs a two-input CPU op on f32 copies of bf16 inputs (the CPU backend
     /// has no bf16 gemm) and converts the result back.
     fn bf16_via_f32(
@@ -1864,6 +1944,10 @@ impl BackendStorage for VulkanStorage {
         }
         if let Some(out) = qgpu::act_matmul(self, rhs, bmnk, lhs_l, rhs_l)? {
             return Ok(out);
+        }
+        if self.dtype == DType::F32 && matches!(rhs.dtype, DType::BF16 | DType::F16) {
+            let r32 = rhs.to_dtype(rhs_l, DType::F32)?;
+            return self.matmul(&r32, bmnk, lhs_l, &Layout::contiguous(rhs_l.shape()));
         }
         if self.dtype == DType::BF16 && rhs.dtype == DType::BF16 {
             let (b, m, n, _) = bmnk;

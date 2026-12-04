@@ -254,4 +254,127 @@ impl RocmStorage {
             Self::new(out_rescue, DType::U8, dev.clone()),
         ))
     }
+
+    /// PR 1 Mode A: 2-Stage Dense Bank Top-2 + Parallel Chan-Welford + CS Guard (`[M, 7]` U32 packed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_bank_top2_cs(
+        &self,
+        x_off: usize,
+        w: &Self,
+        w_off: usize,
+        bias: Option<(&Self, usize)>,
+        core_ids: Option<(&Self, usize)>,
+        mu_rest: Option<(&Self, usize)>,
+        w_rest_bound: f32,
+        b_rest_max: f32,
+        check_cs: bool,
+        guard_top2: bool,
+        m: usize,
+        v_valid: usize,
+        k: usize,
+    ) -> Result<Self> {
+        let sfx = float_sfx(self.dtype)?;
+        let dev = &self.device;
+        let out_packed = dev.alloc((m * 7).max(1) * 4)?;
+        if m > 0 && v_valid > 0 && k > 0 {
+            let n_tiles = v_valid.div_ceil(lmh::LM_DECODE_BN as usize);
+            let ps_bytes = (m * n_tiles).max(1) * 7 * 4;
+            let f1 = dev.get_func(Module::LmHeadArgmax, &format!("lm_bank_top2_stage1_{sfx}"))?;
+            let f2 = dev.get_func(Module::LmHeadArgmax, &format!("lm_bank_top2_stage2_cs_{sfx}"))?;
+            let _ws = dev.workspace_ensure("lm_head_parts", ps_bytes)?;
+            let part_stats = _ws.as_ptr();
+
+            let mut la1 = LaunchArgs::new();
+            la1.ptr(self.ptr_at(x_off))
+                .ptr(w.ptr_at(w_off))
+                .ptr(bias.map(|(bs, off)| bs.ptr_at(off)).unwrap_or(null()))
+                .ptr(part_stats)
+                .u32(m as u32)
+                .u32(v_valid as u32)
+                .u32(k as u32)
+                .u32(n_tiles as u32);
+            dev.launch(
+                f1,
+                (n_tiles as u32, m.div_ceil(4) as u32, 1),
+                (LM_NT, 1, 1),
+                lmh::bank_top2_stage1_smem_bytes(),
+                &mut la1,
+            )?;
+
+            let mut la2 = LaunchArgs::new();
+            la2.ptr(part_stats)
+                .ptr(core_ids.map(|(cs, off)| cs.ptr_at(off)).unwrap_or(null()))
+                .ptr(self.ptr_at(x_off))
+                .ptr(mu_rest.map(|(ms, off)| ms.ptr_at(off)).unwrap_or(null()))
+                .f32(w_rest_bound)
+                .f32(b_rest_max)
+                .ptr(out_packed.as_ptr())
+                .u32(m as u32)
+                .u32(n_tiles as u32)
+                .u32(v_valid as u32)
+                .u32(k as u32)
+                .u32(u32::from(check_cs))
+                .u32(u32::from(guard_top2));
+            dev.launch(
+                f2,
+                (m as u32, 1, 1),
+                (LM_NT, 1, 1),
+                lmh::bank_top2_stage2_smem_bytes(),
+                &mut la2,
+            )?;
+        }
+        Ok(Self::new(out_packed, DType::U32, dev.clone()))
+    }
+
+    /// PR 1 Mode B: 1-Stage Sub-Logits Bank Top-2 + Parallel Chan-Welford + CS Guard (`[M, 7]` U32 packed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn logits_bank_top2_cs(
+        &self,
+        logits_off: usize,
+        logits_row_stride: usize,
+        core_ids: Option<(&Self, usize)>,
+        hidden: Option<(&Self, usize)>,
+        mu_rest: Option<(&Self, usize)>,
+        w_rest_bound: f32,
+        b_rest_max: f32,
+        check_cs: bool,
+        guard_top2: bool,
+        m: usize,
+        v_valid: usize,
+        k: usize,
+    ) -> Result<Self> {
+        let l_sfx = float_sfx(self.dtype)?;
+        let h_sfx = match hidden {
+            Some((h, _)) => float_sfx(h.dtype)?,
+            None => l_sfx,
+        };
+        let fn_name = format!("lm_bank_top2_cs_logits_{l_sfx}_{h_sfx}");
+        let dev = &self.device;
+        let out_packed = dev.alloc((m * 7).max(1) * 4)?;
+        if m > 0 && v_valid > 0 {
+            let func = dev.get_func(Module::LmHeadArgmax, &fn_name)?;
+            let mut la = LaunchArgs::new();
+            la.ptr(self.ptr_at(logits_off))
+                .usize(logits_row_stride)
+                .ptr(core_ids.map(|(cs, off)| cs.ptr_at(off)).unwrap_or(null()))
+                .ptr(hidden.map(|(hs, off)| hs.ptr_at(off)).unwrap_or(null()))
+                .ptr(mu_rest.map(|(ms, off)| ms.ptr_at(off)).unwrap_or(null()))
+                .f32(w_rest_bound)
+                .f32(b_rest_max)
+                .ptr(out_packed.as_ptr())
+                .u32(m as u32)
+                .u32(v_valid as u32)
+                .u32(k as u32)
+                .u32(u32::from(check_cs && hidden.is_some()))
+                .u32(u32::from(guard_top2));
+            dev.launch(
+                func,
+                (m as u32, 1, 1),
+                (LM_NT, 1, 1),
+                lmh::bank_top2_stage2_smem_bytes(),
+                &mut la,
+            )?;
+        }
+        Ok(Self::new(out_packed, DType::U32, dev.clone()))
+    }
 }

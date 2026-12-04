@@ -32,6 +32,7 @@ pub mod layer_norm;
 pub mod linear;
 pub mod loss;
 pub mod moe;
+pub mod nlp_nms;
 pub mod ops;
 pub mod optim;
 pub mod rnn;

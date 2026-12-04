@@ -142,6 +142,10 @@ path = "tests/varlen_flash_attention.rs"
 name = "lm_head_argmax_tests"
 path = "tests/lm_head_argmax_tests.rs"
 
+[[test]]
+name = "nlp_nms_tests"
+path = "tests/nlp_nms_tests.rs"
+
 [[bench]]
 name = "bench_main"
 path = "benches/bench_main.rs"
