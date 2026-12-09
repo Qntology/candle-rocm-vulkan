@@ -1616,3 +1616,150 @@ fn tq_fwht_and_prod_fused_host_contracts() {
     let two_step = run_with(bin, &step2).get_u32("out");
     assert_eq!(fused, two_step, "tq_quant_prod_fused must match same-order 2-step bit-for-bit");
 }
+
+fn build_tile_bounds(lts: &[i32], lte: &[i32], uts: &[i32], ute: &[i32], bc: usize) -> Vec<i32> {
+    let mut tb = Vec::with_capacity(lts.len().div_ceil(bc) * 8);
+    for c0 in (0..lts.len()).step_by(bc) {
+        let c1 = (c0 + bc).min(lts.len());
+        let (mut lmin, mut lmax) = (i32::MAX, i32::MIN);
+        let (mut lemin, mut lemax) = (i32::MAX, i32::MIN);
+        let (mut umin, mut umax) = (i32::MAX, i32::MIN);
+        let (mut uemin, mut uemax) = (i32::MAX, i32::MIN);
+        for j in c0..c1 {
+            lmin = lmin.min(lts[j]);
+            lmax = lmax.max(lts[j]);
+            lemin = lemin.min(lte[j]);
+            lemax = lemax.max(lte[j]);
+            umin = umin.min(uts[j]);
+            umax = umax.max(uts[j]);
+            uemin = uemin.min(ute[j]);
+            uemax = uemax.max(ute[j]);
+        }
+        tb.extend_from_slice(&[lmin, lmax, lemin, lemax, umin, umax, uemin, uemax]);
+    }
+    tb
+}
+
+/// K4 & K6: Verifies FlashMask-3 4-vector 8-int tile-skip + `kv_log_mass` forward AND
+/// LSE-reusing KV-column-parallel backward (`dQ`, `dK`, `dV`) via `CANDLE_ACCEL_HOST=1`.
+#[test]
+fn flashmask3_tile_skip_log_mass_and_lse_backward_host_contracts() {
+    use candle_core::accel::attention::{
+        reference_flashmask_attention, reference_flashmask_attention_bwd,
+    };
+    let Some(bin) = harness() else {
+        return;
+    };
+    let mut rng = SplitMix64::new(0xF43B_2026);
+    let mut rvec = |n: usize| -> Vec<f32> { (0..n).map(|_| (rng.next_normal() * 0.25) as f32).collect() };
+
+    let (b, lq, lk, hq, hkv, d) = (1usize, 36usize, 48usize, 4usize, 2usize, 128usize);
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let q = rvec(b * lq * hq * d);
+    let k = rvec(b * lk * hkv * d);
+    let v = rvec(b * lk * hkv * d);
+    let d_out = rvec(b * lq * hq * d);
+
+    // Block sliding-window + global prefix mask in 4-vector format (`prefix = 8, win = 8`)
+    let prefix = 8i32;
+    let mut lts = vec![lq as i32; lk];
+    let mut lte = vec![lq as i32; lk];
+    let mut uts = vec![prefix; lk];
+    let mut ute = vec![prefix; lk];
+    for j in (prefix as usize)..lk {
+        let win_lo = (j as i32 - 8).max(prefix);
+        let win_hi = ((j as i32) + 9).min(lq as i32);
+        uts[j] = prefix;
+        ute[j] = win_lo;
+        lts[j] = win_hi;
+        lte[j] = lq as i32;
+    }
+    let tb32 = build_tile_bounds(&lts, &lte, &uts, &ute, 32);
+    let tb16 = build_tile_bounds(&lts, &lte, &uts, &ute, 16);
+
+    // Log mass prior `ln(|H_c|)` simulating perforated hole cluster sizes 1..4
+    let kv_log_mass: Vec<f32> = (0..lk).map(|j| (((j % 4) + 1) as f32).ln()).collect();
+
+    let inp = ReferenceInputs {
+        q: &q,
+        k: &k,
+        v: &v,
+        batch: b,
+        lq,
+        lk,
+        hq,
+        hkv,
+        d,
+        cu_q: None,
+        cu_k: None,
+        alibi: None,
+    };
+    let (ref_o, ref_lse) = reference_flashmask_attention(
+        &inp,
+        scale,
+        0.0,
+        Some(&lts),
+        Some(&lte),
+        Some(&uts),
+        Some(&ute),
+        Some(&kv_log_mass),
+    )
+    .unwrap();
+    let (ref_dq, ref_dk, ref_dv) = reference_flashmask_attention_bwd(
+        &inp,
+        &ref_o,
+        &d_out,
+        &ref_lse,
+        scale,
+        Some(&lts),
+        Some(&lte),
+        Some(&uts),
+        Some(&ute),
+        Some(&kv_log_mass),
+    )
+    .unwrap();
+
+    // Check softmax drift if kv_log_mass is omitted vs included
+    let (no_mass_o, _) = reference_flashmask_attention(
+        &inp,
+        scale,
+        0.0,
+        Some(&lts),
+        Some(&lte),
+        Some(&uts),
+        Some(&ute),
+        None,
+    )
+    .unwrap();
+    let drift_l2: f64 = ref_o
+        .iter()
+        .zip(no_mass_o.iter())
+        .map(|(&a, &b)| ((a - b) as f64).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        / ref_o.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+    assert!(drift_l2 > 0.01, "expected measurable drift without kv_log_mass, got {drift_l2}");
+
+    let mut req = Arrays::default();
+    req.str("op", "fa_fm_bwd")
+        .u32("dims", &[b as u32, lq as u32, lk as u32, hq as u32, hkv as u32, d as u32])
+        .f32("fparams", &[scale, 0.0])
+        .f32("q", &q)
+        .f32("k", &k)
+        .f32("v", &v)
+        .f32("do", &d_out)
+        .i32("lts", &lts)
+        .i32("lte", &lte)
+        .i32("uts", &uts)
+        .i32("ute", &ute)
+        .i32("tile_bounds_32", &tb32)
+        .i32("tile_bounds_16", &tb16)
+        .f32("kv_log_mass", &kv_log_mass);
+
+    let out = run_with(bin, &req);
+    assert_close("fa_fm fwd o", &out.get_f32("o"), &ref_o, 1e-5, 1e-5);
+    assert_close("fa_fm fwd lse", &out.get_f32("lse"), &ref_lse, 1e-5, 1e-5);
+    assert_close("fa_fm bwd dq", &out.get_f32("dq"), &ref_dq, 1e-4, 1e-4);
+    assert_close("fa_fm bwd dk", &out.get_f32("dk"), &ref_dk, 1e-4, 1e-4);
+    assert_close("fa_fm bwd dv", &out.get_f32("dv"), &ref_dv, 1e-4, 1e-4);
+}

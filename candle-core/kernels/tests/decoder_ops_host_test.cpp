@@ -183,6 +183,60 @@ static void run_rope_kv_write(const Arrays &in, Arrays &out) {
     out["v_cache"] = f32_arr(v_cache);
 }
 
+template <typename TX>
+static void run_wan_rmsnorm_rope3d_fwd(const Arrays &in, Arrays &out) {
+    const uint32_t *dm = need(in, "dims").as<uint32_t>(); // B, T, D, head_dim, flags
+    const uint32_t B = dm[0], T = dm[1], D = dm[2], head_dim = dm[3], flags = dm[4];
+    const float eps = need(in, "eps").as<float>()[0];
+    const Arr &xa = need(in, "x");
+    const Arr *wa = opt(in, "w");
+    const Arr &cosa = need(in, "cos");
+    const Arr &sina = need(in, "sin");
+
+    auto x = convert<TX>(xa.as<float>(), xa.len<float>());
+    std::vector<TX> y_out((size_t)B * T * D);
+    std::vector<float> inv_rms_out((size_t)B * T);
+
+    candle_emu::launch(B * T, 1, 1, DEC_NT, (DEC_NT + D) * sizeof(float), [&]() {
+        wan_rmsnorm_rope3d_fwd_impl<TX>(
+            x.data(), wa ? wa->as<float>() : nullptr, cosa.as<float>(), sina.as<float>(),
+            y_out.data(), inv_rms_out.data(), B, T, D, head_dim, eps, flags
+        );
+    });
+
+    out["y"] = f32_arr(y_out);
+    out["inv_rms"] = f32_arr(inv_rms_out);
+}
+
+template <typename TX>
+static void run_wan_rmsnorm_rope3d_bwd(const Arrays &in, Arrays &out) {
+    const uint32_t *dm = need(in, "dims").as<uint32_t>(); // B, T, D, head_dim, flags
+    const uint32_t B = dm[0], T = dm[1], D = dm[2], head_dim = dm[3], flags = dm[4];
+    const float eps = need(in, "eps").as<float>()[0];
+    const Arr &dya = need(in, "dy");
+    const Arr &xa = need(in, "x");
+    const Arr *wa = opt(in, "w");
+    const Arr *inva = opt(in, "inv_rms");
+    const Arr &cosa = need(in, "cos");
+    const Arr &sina = need(in, "sin");
+
+    auto dy = convert<TX>(dya.as<float>(), dya.len<float>());
+    auto x = convert<TX>(xa.as<float>(), xa.len<float>());
+    std::vector<TX> dx_out((size_t)B * T * D);
+    std::vector<float> dw_partial((size_t)B * T * D);
+
+    candle_emu::launch(B * T, 1, 1, DEC_NT, (DEC_NT + 2u * D) * sizeof(float), [&]() {
+        wan_rmsnorm_rope3d_bwd_impl<TX>(
+            dy.data(), x.data(), wa ? wa->as<float>() : nullptr,
+            inva ? inva->as<float>() : nullptr, cosa.as<float>(), sina.as<float>(),
+            dx_out.data(), dw_partial.data(), B, T, D, head_dim, eps, flags
+        );
+    });
+
+    out["dx"] = f32_arr(dx_out);
+    out["dw_partial"] = f32_arr(dw_partial);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s <in.bin> <out.bin>\n", argv[0]);
@@ -211,6 +265,14 @@ int main(int argc, char **argv) {
         if (dt == 0) run_rope_kv_write<float>(in, out);
         else if (dt == 1) run_rope_kv_write<ax_f16>(in, out);
         else run_rope_kv_write<ax_bf16>(in, out);
+    } else if (op == "wan_rmsnorm_rope3d_fwd") {
+        if (dt == 0) run_wan_rmsnorm_rope3d_fwd<float>(in, out);
+        else if (dt == 1) run_wan_rmsnorm_rope3d_fwd<ax_f16>(in, out);
+        else run_wan_rmsnorm_rope3d_fwd<ax_bf16>(in, out);
+    } else if (op == "wan_rmsnorm_rope3d_bwd") {
+        if (dt == 0) run_wan_rmsnorm_rope3d_bwd<float>(in, out);
+        else if (dt == 1) run_wan_rmsnorm_rope3d_bwd<ax_f16>(in, out);
+        else run_wan_rmsnorm_rope3d_bwd<ax_bf16>(in, out);
     } else {
         throw std::runtime_error("unknown op: " + op);
     }

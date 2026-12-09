@@ -505,6 +505,76 @@ static Arrays op_tq_quant_prod_fused(const Arrays &in) {
     return res;
 }
 
+// K4 & K6: FlashMask-3 4-Vec 8-Int Forward + LSE-Reusing KV-Column-Parallel Backward
+static Arrays op_fa_fm_bwd(const Arrays &in) {
+    const ax_u32 *dims = need(in, "dims").as<ax_u32>(); // B, Lq, Lk, Hq, Hkv, D
+    const float *fp = need(in, "fparams").as<float>();  // scale, softcap
+    const ax_u32 B = dims[0], Lq = dims[1], Lk = dims[2], Hq = dims[3], Hkv = dims[4], D = dims[5];
+    const float scale = fp[0], softcap = fp[1];
+
+    const float *q = need(in, "q").as<float>();
+    const float *k = need(in, "k").as<float>();
+    const float *v = need(in, "v").as<float>();
+    const float *do_ = need(in, "do").as<float>();
+    const Arr *lts_a = opt(in, "lts"), *lte_a = opt(in, "lte"), *uts_a = opt(in, "uts"), *ute_a = opt(in, "ute");
+    const Arr *tb32_a = opt(in, "tile_bounds_32");
+    const Arr *tb16_a = opt(in, "tile_bounds_16");
+    const Arr *km_a = opt(in, "kv_log_mass");
+
+    const int *lts = lts_a ? lts_a->as<int>() : nullptr;
+    const int *lte = lte_a ? lte_a->as<int>() : nullptr;
+    const int *uts = uts_a ? uts_a->as<int>() : nullptr;
+    const int *ute = ute_a ? ute_a->as<int>() : nullptr;
+    const int *tb32 = tb32_a ? tb32_a->as<int>() : nullptr;
+    const int *tb16 = tb16_a ? tb16_a->as<int>() : nullptr;
+    const float *km = km_a ? km_a->as<float>() : nullptr;
+
+    const ax_u64 q_rows = (ax_u64)B * Lq * Hq;
+    const ax_u64 k_rows = (ax_u64)B * Lk * Hkv;
+    std::vector<float> o(q_rows * D, 0.0f);
+    std::vector<float> lse(q_rows, -AX_INF);
+    std::vector<float> delta(q_rows, 0.0f);
+    std::vector<float> dq(q_rows * D, 0.0f);
+    std::vector<float> dk(k_rows * D, 0.0f);
+    std::vector<float> dv(k_rows * D, 0.0f);
+
+    const ax_u64 q_sb = (ax_u64)Lq * Hq * D, q_ss = (ax_u64)Hq * D, q_sh = D;
+    const ax_u64 k_sb = (ax_u64)Lk * Hkv * D, k_ss = (ax_u64)Hkv * D, k_sh = D;
+
+    // K4 Forward
+    const unsigned gx_fwd = (Lq + 15u) / 16u;
+    const size_t smem_fwd = ((16 + 32) * (D + 1) + 16 * 32) * 4;
+    candle_emu::launch(gx_fwd, Hq, B, FA_NT, smem_fwd, [&] {
+        fa_tile_flashmask_impl<float, float, 16, 32, 128>(
+            q, k, v, o.data(), lse.data(), lts, lte, uts, ute, tb32, km,
+            Lq, Lk, Hq, Hkv, D, q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, k_sb, k_ss, k_sh, scale, softcap
+        );
+    });
+
+    // K6 Preprocess + Backward
+    candle_emu::launch((unsigned)q_rows, 1, 1, FA_NT, FA_NT * 4, [&] {
+        fa_bwd_preprocess_impl<float>(o.data(), do_, delta.data(), (ax_u32)q_rows, D);
+    });
+    const unsigned gx_bwd = (Lk + 15u) / 16u;
+    const size_t smem_bwd = (2 * (16 + 16) * (D + 1) + 2 * 16 * 16) * 4;
+    candle_emu::launch(gx_bwd, Hkv, B, FA_NT, smem_bwd, [&] {
+        fa_bwd_kv_tile_impl<float, 16, 16, 128>(
+            q, k, v, do_, lse.data(), delta.data(), dq.data(), dk.data(), dv.data(),
+            lts, lte, uts, ute, tb16, km,
+            Lq, Lk, Hq, Hkv, D, q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, k_sb, k_ss, k_sh, scale
+        );
+    });
+
+    Arrays res;
+    res["o"] = make_arr(o, 0);
+    res["lse"] = make_arr(lse, 0);
+    res["delta"] = make_arr(delta, 0);
+    res["dq"] = make_arr(dq, 0);
+    res["dk"] = make_arr(dk, 0);
+    res["dv"] = make_arr(dv, 0);
+    return res;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s <in> <out>\n", argv[0]);
@@ -516,6 +586,7 @@ int main(int argc, char **argv) {
         std::string op(reinterpret_cast<const char *>(opa.bytes.data()), opa.bytes.size());
         Arrays out;
         if (op == "fa") out = op_fa_dispatch(in);
+        else if (op == "fa_fm_bwd") out = op_fa_fm_bwd(in);
         else if (op == "tq_quant") out = op_tq_quant(in);
         else if (op == "tq_signs") out = op_tq_signs(in);
         else if (op == "tq_dequant") out = op_tq_dequant(in);

@@ -55,6 +55,30 @@ pub fn flash_attn_instantiation(name: &str) -> Option<String> {
     if let Some(o) = name.strip_prefix("fa_combine_") {
         return Some(format!("FA_COMBINE_KERNEL({name}, {})", ctype(o)?));
     }
+    if let Some(o) = name.strip_prefix("fa_bwd_prep_") {
+        return Some(format!("FA_BWD_PREP_KERNEL({name}, {})", ctype(o)?));
+    }
+    if let Some(rest) = name.strip_prefix("fa_fm_d") {
+        let (d_str, dt) = rest.split_once('_')?;
+        let dmax: usize = d_str.parse().ok()?;
+        let t = ctype(dt)?;
+        let (dm, br, bc) = tile_config(FlashAttnVersion::V2, dmax);
+        if dm != dmax {
+            return None;
+        }
+        return Some(format!(
+            "FA_FLASHMASK_KERNEL({name}, {t}, {t}, {br}, {bc}, {dmax})"
+        ));
+    }
+    if let Some(rest) = name.strip_prefix("fa_bwd_d") {
+        let (d_str, dt) = rest.split_once('_')?;
+        let dmax: usize = d_str.parse().ok()?;
+        let t = ctype(dt)?;
+        if dmax != 128 {
+            return None;
+        }
+        return Some(format!("FA_BWD_KV_KERNEL({name}, {t}, 16, 16, 128)"));
+    }
     if let Some(rest) = name.strip_prefix("fa_bt_d") {
         let (d_str, dt) = rest.split_once('_')?;
         let dmax: usize = d_str.parse().ok()?;

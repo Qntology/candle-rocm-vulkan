@@ -910,4 +910,177 @@ impl RocmStorage {
         }
         Ok(Self::new(out, DType::F32, self.device.clone()))
     }
+
+    /// K4: FlashMask-3 4-Vector 8-Int Tile-Skip + `kv_log_mass` Forward + LSE Export on ROCm.
+    /// Contiguous `[B, L, H, D]` layout (`D <= 128`); returns `(output, lse [B, Lq, Hq])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attn_flashmask_fwd(
+        &self,
+        k: &Self,
+        v: &Self,
+        lts: Option<&Self>,
+        lte: Option<&Self>,
+        uts: Option<&Self>,
+        ute: Option<&Self>,
+        tile_bounds: Option<&Self>,
+        kv_log_mass: Option<&Self>,
+        b: usize,
+        lq: usize,
+        lk: usize,
+        hq: usize,
+        hkv: usize,
+        d: usize,
+        scale: f32,
+        softcap: f32,
+    ) -> Result<(Self, Self)> {
+        if d > 128 || k.dtype != self.dtype || v.dtype != self.dtype {
+            bail!("flash_attn_flashmask_fwd: expected matching F32/F16/BF16 with d <= 128");
+        }
+        let sfx = half_sfx(self.dtype, "flash-attn-fm")?;
+        let rows = b * lq * hq;
+        let out = self.device.alloc((rows * d).max(1) * self.esz())?;
+        let lse = self.device.alloc(rows.max(1) * 4)?;
+        if rows > 0 && lk > 0 && d > 0 {
+            let func = self
+                .device
+                .get_func(Module::FlashAttn, &format!("fa_fm_d128_{sfx}"))?;
+            let (br, bc) = (16usize, 32usize);
+            let smem = att::tile_smem_bytes(d, br, bc);
+            let mut a = LaunchArgs::new();
+            a.ptr(self.ptr_at(0))
+                .ptr(k.ptr_at(0))
+                .ptr(v.ptr_at(0))
+                .ptr(out.as_ptr())
+                .ptr(lse.as_ptr())
+                .ptr(lts.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(lte.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(uts.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(ute.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(tile_bounds.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(kv_log_mass.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .u32(lq as u32)
+                .u32(lk as u32)
+                .u32(hq as u32)
+                .u32(hkv as u32)
+                .u32(d as u32)
+                .usize(lq * hq * d)
+                .usize(hq * d)
+                .usize(d)
+                .usize(lk * hkv * d)
+                .usize(hkv * d)
+                .usize(d)
+                .usize(lk * hkv * d)
+                .usize(hkv * d)
+                .usize(d)
+                .f32(scale)
+                .f32(softcap);
+            let grid = (lq.div_ceil(br).max(1) as u32, hq as u32, b as u32);
+            self.device
+                .launch(func, grid, (FA_THREADS as u32, 1, 1), smem as u32, &mut a)?;
+        }
+        Ok((
+            Self::new(out, self.dtype, self.device.clone()),
+            Self::new(lse, DType::F32, self.device.clone()),
+        ))
+    }
+
+    /// K6: LSE-Reusing KV-Column-Parallel FlashAttention Backward on ROCm.
+    /// Contiguous `[B, L, H, D]` layout (`D <= 128`); `tile_bounds` (if supplied) must use `BC = 16`.
+    /// Returns `(dq_f32, dk, dv)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attn_flashmask_bwd(
+        &self,
+        k: &Self,
+        v: &Self,
+        o: &Self,
+        d_out: &Self,
+        lse: &Self,
+        lts: Option<&Self>,
+        lte: Option<&Self>,
+        uts: Option<&Self>,
+        ute: Option<&Self>,
+        tile_bounds_bc16: Option<&Self>,
+        kv_log_mass: Option<&Self>,
+        b: usize,
+        lq: usize,
+        lk: usize,
+        hq: usize,
+        hkv: usize,
+        d: usize,
+        scale: f32,
+    ) -> Result<(Self, Self, Self)> {
+        if d > 128 || k.dtype != self.dtype || v.dtype != self.dtype || o.dtype != self.dtype || d_out.dtype != self.dtype {
+            bail!("flash_attn_flashmask_bwd: expected matching F32/F16/BF16 with d <= 128");
+        }
+        let sfx = half_sfx(self.dtype, "flash-attn-bwd")?;
+        let total_q_rows = b * lq * hq;
+        let total_k_rows = b * lk * hkv;
+        let dq_buf = self.device.alloc_zeros((total_q_rows * d).max(1) * 4)?;
+        let dk_buf = self.device.alloc_zeros((total_k_rows * d).max(1) * self.esz())?;
+        let dv_buf = self.device.alloc_zeros((total_k_rows * d).max(1) * self.esz())?;
+        if total_q_rows > 0 && lk > 0 && d > 0 {
+            let delta_buf = self.device.alloc(total_q_rows * 4)?;
+            let prep = self
+                .device
+                .get_func(Module::FlashAttn, &format!("fa_bwd_prep_{sfx}"))?;
+            let mut ap = LaunchArgs::new();
+            ap.ptr(o.ptr_at(0))
+                .ptr(d_out.ptr_at(0))
+                .ptr(delta_buf.as_ptr())
+                .u32(total_q_rows as u32)
+                .u32(d as u32);
+            self.device.launch(
+                prep,
+                (total_q_rows as u32, 1, 1),
+                (FA_THREADS as u32, 1, 1),
+                (FA_THREADS * 4) as u32,
+                &mut ap,
+            )?;
+
+            let bwd = self
+                .device
+                .get_func(Module::FlashAttn, &format!("fa_bwd_d128_{sfx}"))?;
+            let (br, bc) = (16usize, 16usize);
+            let smem = (2 * (br + bc) * (d + 1) + 2 * br * bc) * 4;
+            let mut ab = LaunchArgs::new();
+            ab.ptr(self.ptr_at(0))
+                .ptr(k.ptr_at(0))
+                .ptr(v.ptr_at(0))
+                .ptr(d_out.ptr_at(0))
+                .ptr(lse.ptr_at(0))
+                .ptr(delta_buf.as_ptr())
+                .ptr(dq_buf.as_ptr())
+                .ptr(dk_buf.as_ptr())
+                .ptr(dv_buf.as_ptr())
+                .ptr(lts.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(lte.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(uts.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(ute.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(tile_bounds_bc16.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .ptr(kv_log_mass.map(|s| s.ptr_at(0)).unwrap_or(null()))
+                .u32(lq as u32)
+                .u32(lk as u32)
+                .u32(hq as u32)
+                .u32(hkv as u32)
+                .u32(d as u32)
+                .usize(lq * hq * d)
+                .usize(hq * d)
+                .usize(d)
+                .usize(lk * hkv * d)
+                .usize(hkv * d)
+                .usize(d)
+                .usize(lk * hkv * d)
+                .usize(hkv * d)
+                .usize(d)
+                .f32(scale);
+            let grid = (lk.div_ceil(bc).max(1) as u32, hkv as u32, b as u32);
+            self.device
+                .launch(bwd, grid, (FA_THREADS as u32, 1, 1), smem as u32, &mut ab)?;
+        }
+        Ok((
+            Self::new(dq_buf, DType::F32, self.device.clone()),
+            Self::new(dk_buf, self.dtype, self.device.clone()),
+            Self::new(dv_buf, self.dtype, self.device.clone()),
+        ))
+    }
 }

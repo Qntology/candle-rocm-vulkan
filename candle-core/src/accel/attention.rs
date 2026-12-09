@@ -820,6 +820,151 @@ pub fn reference_attention(inp: &ReferenceInputs<'_>, p: &FlashAttnParams) -> Re
     Ok(out)
 }
 
+/// CPU FP32 reference for K4 FlashMask-3 4-vector forward with optional `kv_log_mass` prior.
+/// Returns `(output [(batch * lq) * hq * d], lse [batch * lq * hq])`.
+#[allow(clippy::too_many_arguments)]
+pub fn reference_flashmask_attention(
+    inp: &ReferenceInputs<'_>,
+    scale: f32,
+    softcap: f32,
+    lts: Option<&[i32]>,
+    lte: Option<&[i32]>,
+    uts: Option<&[i32]>,
+    ute: Option<&[i32]>,
+    kv_log_mass: Option<&[f32]>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let (b, lq, lk, hq, hkv, d) = (inp.batch, inp.lq, inp.lk, inp.hq, inp.hkv, inp.d);
+    if hkv == 0 || hq % hkv != 0 {
+        bail!("flash-attn-fm: {hq} query heads not divisible by {hkv}");
+    }
+    let group = hq / hkv;
+    let total_rows = b * lq * hq;
+    let mut out = vec![0f32; total_rows * d];
+    let mut lse = vec![f32::NEG_INFINITY; total_rows];
+    let has_4vec = lts.is_some() && lte.is_some() && uts.is_some() && ute.is_some();
+
+    for bi in 0..b {
+        for i in 0..lq {
+            for h in 0..hq {
+                let hk = h / group;
+                let orow = (bi * lq + i) * hq + h;
+                let qv = &inp.q[orow * d..(orow + 1) * d];
+                let mut scores = vec![f32::NEG_INFINITY; lk];
+                let mut mx = f32::NEG_INFINITY;
+                for j in 0..lk {
+                    if has_4vec {
+                        let qi = i as i32;
+                        let masked = (lts.unwrap()[j] <= qi && qi < lte.unwrap()[j])
+                            || (uts.unwrap()[j] <= qi && qi < ute.unwrap()[j]);
+                        if masked {
+                            continue;
+                        }
+                    }
+                    let kv = &inp.k[((bi * lk + j) * hkv + hk) * d..((bi * lk + j) * hkv + hk + 1) * d];
+                    let dot: f32 = qv.iter().zip(kv).map(|(x, y)| x * y).sum();
+                    let mut sc = dot * scale + kv_log_mass.map_or(0.0, |m| m[j]);
+                    if softcap > 0.0 {
+                        sc = softcap * (sc / softcap).tanh();
+                    }
+                    scores[j] = sc;
+                    mx = mx.max(sc);
+                }
+                if !mx.is_finite() {
+                    continue;
+                }
+                let mut sum = 0.0f32;
+                for sc in &mut scores {
+                    if *sc == f32::NEG_INFINITY {
+                        *sc = 0.0;
+                    } else {
+                        *sc = (*sc - mx).exp();
+                        sum += *sc;
+                    }
+                }
+                if sum > 0.0 {
+                    lse[orow] = mx + sum.ln();
+                    let inv = 1.0 / sum;
+                    for j in 0..lk {
+                        let p = scores[j] * inv;
+                        if p != 0.0 {
+                            let vv = &inp.v[((bi * lk + j) * hkv + hk) * d..((bi * lk + j) * hkv + hk + 1) * d];
+                            for dd in 0..d {
+                                out[orow * d + dd] += p * vv[dd];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((out, lse))
+}
+
+/// CPU FP32 reference for K6 LSE-reusing FlashMask-3 backward pass.
+/// Returns `(dq, dk, dv)` matching Q, K, V `[B, L, H, D]` shapes.
+#[allow(clippy::too_many_arguments)]
+pub fn reference_flashmask_attention_bwd(
+    inp: &ReferenceInputs<'_>,
+    out: &[f32],
+    d_out: &[f32],
+    lse: &[f32],
+    scale: f32,
+    lts: Option<&[i32]>,
+    lte: Option<&[i32]>,
+    uts: Option<&[i32]>,
+    ute: Option<&[i32]>,
+    kv_log_mass: Option<&[f32]>,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let (b, lq, lk, hq, hkv, d) = (inp.batch, inp.lq, inp.lk, inp.hq, inp.hkv, inp.d);
+    let group = hq / hkv;
+    let mut dq = vec![0f32; b * lq * hq * d];
+    let mut dk = vec![0f32; b * lk * hkv * d];
+    let mut dv = vec![0f32; b * lk * hkv * d];
+    let has_4vec = lts.is_some() && lte.is_some() && uts.is_some() && ute.is_some();
+
+    for bi in 0..b {
+        for i in 0..lq {
+            for h in 0..hq {
+                let hk = h / group;
+                let orow = (bi * lq + i) * hq + h;
+                let row_lse = lse[orow];
+                if !row_lse.is_finite() {
+                    continue;
+                }
+                let qv = &inp.q[orow * d..(orow + 1) * d];
+                let ov = &out[orow * d..(orow + 1) * d];
+                let dov = &d_out[orow * d..(orow + 1) * d];
+                let delta: f32 = ov.iter().zip(dov).map(|(a, b)| a * b).sum();
+
+                for j in 0..lk {
+                    if has_4vec {
+                        let qi = i as i32;
+                        let masked = (lts.unwrap()[j] <= qi && qi < lte.unwrap()[j])
+                            || (uts.unwrap()[j] <= qi && qi < ute.unwrap()[j]);
+                        if masked {
+                            continue;
+                        }
+                    }
+                    let krow = (bi * lk + j) * hkv + hk;
+                    let kv = &inp.k[krow * d..(krow + 1) * d];
+                    let vv = &inp.v[krow * d..(krow + 1) * d];
+                    let dot: f32 = qv.iter().zip(kv).map(|(x, y)| x * y).sum();
+                    let sc = dot * scale + kv_log_mass.map_or(0.0, |m| m[j]);
+                    let p = (sc - row_lse).exp();
+                    let dp: f32 = dov.iter().zip(vv).map(|(a, b)| a * b).sum();
+                    let ds = p * (dp - delta);
+                    for dd in 0..d {
+                        dv[krow * d + dd] += p * dov[dd];
+                        dk[krow * d + dd] += scale * ds * qv[dd];
+                        dq[orow * d + dd] += scale * ds * kv[dd];
+                    }
+                }
+            }
+        }
+    }
+    Ok((dq, dk, dv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

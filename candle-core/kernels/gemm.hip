@@ -178,6 +178,114 @@ DEVFN void gemm_skinny_impl(const T *A, const T *B, T *C, const uint32_t transa,
     }
 }
 
+// 128B XOR bank-conflict-free LDS swizzle F16 GEMM (K1c):
+// Stores F16 tiles in LDS (4 KiB total vs 8.3 KiB F32) with bijective 4-element bank group XOR
+// `(col & 3) | (((col >> 2) ^ (kk & 15)) << 2)` and accumulates pairwise in F32 (rounding once
+// on store). Compatible with all wave32/wave64 targets and identical `gemm_f16` ABI.
+DEVFN size_t gemm_swz16(size_t kk, size_t col) {
+    return (col & 3u) | (((col >> 2) ^ (kk & 15u)) << 2);
+}
+
+DEVFN void gemm_f16_xor_impl(const f16_t *A, const f16_t *B, f16_t *C, const uint32_t transa,
+                              const uint32_t transb, const size_t m, const size_t n, const size_t k,
+                              const size_t lda, const size_t ldb, const size_t ldc,
+                              const int64_t stride_a, const int64_t stride_b, const int64_t stride_c,
+                              const size_t batch) {
+    __shared__ uint16_t As[GEMM_BK][GEMM_BM];
+    __shared__ uint16_t Bs[GEMM_BK][GEMM_BN];
+    const size_t tid = threadIdx.x;
+    const size_t tx = tid % (GEMM_BM / GEMM_TM);
+    const size_t ty = tid / (GEMM_BM / GEMM_TM);
+    const size_t tiles_m = (m + GEMM_BM - 1) / GEMM_BM;
+    const size_t tiles_n = (n + GEMM_BN - 1) / GEMM_BN;
+    constexpr size_t GROUP_M = 8;
+    for (size_t bz = blockIdx.z; bz < batch; bz += gridDim.z) {
+        const f16_t *a = A + (int64_t)bz * stride_a;
+        const f16_t *b = B + (int64_t)bz * stride_b;
+        f16_t *c = C + (int64_t)bz * stride_c;
+        for (size_t raw_j = blockIdx.y; raw_j < tiles_n; raw_j += gridDim.y) {
+            for (size_t raw_i = blockIdx.x; raw_i < tiles_m; raw_i += gridDim.x) {
+                const size_t pid = raw_j * tiles_m + raw_i;
+                const size_t num_pid_in_group = GROUP_M * tiles_n;
+                const size_t group_id = pid / num_pid_in_group;
+                const size_t first_pid_m = group_id * GROUP_M;
+                const size_t group_size_m =
+                    (tiles_m - first_pid_m) < GROUP_M ? (tiles_m - first_pid_m) : GROUP_M;
+                const size_t rem = pid - group_id * num_pid_in_group;
+                const size_t ti = first_pid_m + (rem % group_size_m);
+                const size_t tj = rem / group_size_m;
+                const size_t i0 = ti * GEMM_BM;
+                const size_t j0 = tj * GEMM_BN;
+                float acc[GEMM_TM][GEMM_TN];
+                for (int r = 0; r < GEMM_TM; ++r) {
+                    for (int s = 0; s < GEMM_TN; ++s) {
+                        acc[r][s] = 0.0f;
+                    }
+                }
+                for (size_t p0 = 0; p0 < k; p0 += GEMM_BK) {
+                    for (size_t e = tid; e < GEMM_BM * GEMM_BK; e += GEMM_THREADS) {
+                        const size_t ii = transa ? e / GEMM_BK : e % GEMM_BM;
+                        const size_t kk = transa ? e % GEMM_BK : e / GEMM_BM;
+                        const size_t i = i0 + ii;
+                        const size_t p = p0 + kk;
+                        uint16_t v = 0;
+                        if (i < m && p < k) {
+                            v = (transa ? a[p + i * lda] : a[i + p * lda]).bits;
+                        }
+                        As[kk][gemm_swz16(kk, ii)] = v;
+                    }
+                    for (size_t e = tid; e < GEMM_BN * GEMM_BK; e += GEMM_THREADS) {
+                        const size_t jj = transb ? e % GEMM_BN : e / GEMM_BK;
+                        const size_t kk = transb ? e / GEMM_BN : e % GEMM_BK;
+                        const size_t j = j0 + jj;
+                        const size_t p = p0 + kk;
+                        uint16_t v = 0;
+                        if (j < n && p < k) {
+                            v = (transb ? b[j + p * ldb] : b[p + j * ldb]).bits;
+                        }
+                        Bs[kk][gemm_swz16(kk, jj)] = v;
+                    }
+                    __syncthreads();
+                    // Paired k-unroll by 2 mapping cleanly to RDNA2 v_dot2_f32_f16 / F32 FMA
+                    for (int kk = 0; kk < GEMM_BK; kk += 2) {
+                        float av0[GEMM_TM], av1[GEMM_TM];
+                        float bv0[GEMM_TN], bv1[GEMM_TN];
+                        for (int r = 0; r < GEMM_TM; ++r) {
+                            const size_t ii = tx + r * (GEMM_BM / GEMM_TM);
+                            av0[r] = f16_to_float(As[kk][gemm_swz16((size_t)kk, ii)]);
+                            av1[r] = f16_to_float(As[kk + 1][gemm_swz16((size_t)(kk + 1), ii)]);
+                        }
+                        for (int s = 0; s < GEMM_TN; ++s) {
+                            const size_t jj = ty + s * (GEMM_BN / GEMM_TN);
+                            bv0[s] = f16_to_float(Bs[kk][gemm_swz16((size_t)kk, jj)]);
+                            bv1[s] = f16_to_float(Bs[kk + 1][gemm_swz16((size_t)(kk + 1), jj)]);
+                        }
+                        for (int r = 0; r < GEMM_TM; ++r) {
+                            for (int s = 0; s < GEMM_TN; ++s) {
+                                acc[r][s] = fmaf(av0[r], bv0[s], acc[r][s]);
+                                acc[r][s] = fmaf(av1[r], bv1[s], acc[r][s]);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+                for (int s = 0; s < GEMM_TN; ++s) {
+                    const size_t j = j0 + ty + s * (GEMM_BN / GEMM_TN);
+                    if (j >= n) {
+                        continue;
+                    }
+                    for (int r = 0; r < GEMM_TM; ++r) {
+                        const size_t i = i0 + tx + r * (GEMM_BM / GEMM_TM);
+                        if (i < m) {
+                            c[i + j * ldc] = Ty<f16_t>::from(acc[r][s]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #define GEMM_FNS(T, SFX)                                                                                       \
     extern "C" __global__ void __launch_bounds__(GEMM_THREADS)                                                 \
         gemm_##SFX(const T *A, const T *B, T *C, const uint32_t transa, const uint32_t transb, const size_t m, \
@@ -199,5 +307,21 @@ DEVFN void gemm_skinny_impl(const T *A, const T *B, T *C, const uint32_t transa,
 
 GEMM_FNS(float, f32)
 GEMM_FNS(double, f64)
-GEMM_FNS(f16_t, f16)
 GEMM_FNS(bf16_t, bf16)
+
+extern "C" __global__ void __launch_bounds__(GEMM_THREADS)
+    gemm_f16(const f16_t *A, const f16_t *B, f16_t *C, const uint32_t transa, const uint32_t transb, const size_t m,
+             const size_t n, const size_t k, const size_t lda, const size_t ldb, const size_t ldc,
+             const int64_t stride_a, const int64_t stride_b, const int64_t stride_c, const size_t batch) {
+    gemm_f16_xor_impl(A, B, C, transa, transb, m, n, k, lda, ldb, ldc, stride_a, stride_b, stride_c, batch);
+}
+CANDLE_REGISTER(gemm_f16)
+
+extern "C" __global__ void __launch_bounds__(256)
+    gemm_skinny_f16(const f16_t *A, const f16_t *B, f16_t *C, const uint32_t transa, const uint32_t transb,
+                    const size_t m, const size_t n, const size_t k, const size_t lda, const size_t ldb,
+                    const size_t ldc, const int64_t stride_a, const int64_t stride_b, const int64_t stride_c,
+                    const size_t batch) {
+    gemm_skinny_impl<f16_t>(A, B, C, transa, transb, m, n, k, lda, ldb, ldc, stride_a, stride_b, stride_c, batch);
+}
+CANDLE_REGISTER(gemm_skinny_f16)
