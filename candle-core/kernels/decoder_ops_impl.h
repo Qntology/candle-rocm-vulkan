@@ -739,6 +739,161 @@ AX_DEV void layernorm_2p_impl(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 6) Wan2.1 Whole-Dim RMSNorm (D=1536/384/256) + Interleaved 3D-M RoPE Fwd & Bwd (K2, K7)
+//
+// Avoids calling per-head rope_kv_write QK-norm (which causes ~36.2% relative L2 distortion on
+// WanSelfAttention because WanRMSNorm normalizes across the full D=1536 tensor, not per-head).
+// Grid: (B * T, 1, 1), Block: (DEC_NT, 1, 1)
+// Fwd SMEM: (DEC_NT + D) * 4 B (~7 KiB for D=1536).
+// Bwd SMEM: (DEC_NT + 2 * D) * 4 B (~13 KiB for D=1536).
+// ---------------------------------------------------------------------------
+template <typename TX>
+AX_DEV void wan_rmsnorm_rope3d_fwd_impl(
+    const TX *x,
+    const float *w,
+    const float *cos_tab,
+    const float *sin_tab,
+    TX *y_out,
+    float *inv_rms_out,
+    ax_u32 B,
+    ax_u32 T,
+    ax_u32 D,
+    ax_u32 head_dim,
+    float eps,
+    ax_u32 flags
+) {
+    const ax_u32 row = AX_BID_X;
+    const ax_u32 rows = B * T;
+    if (row >= rows || D == 0u || head_dim < 2u || (D & 1u) != 0u || (head_dim & 1u) != 0u) return;
+
+    float *smem = ax_smem();
+    float *xbuf = smem + DEC_NT;
+    const ax_u32 tid = AX_TID;
+    const ax_u64 base = (ax_u64)row * (ax_u64)D;
+    const bool plus_one = (flags & RES_RMS_PLUS_ONE_WEIGHT) != 0u;
+
+    float sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
+    ax_u32 step_idx = 0u;
+    for (ax_u32 col = tid; col < D; col += DEC_NT, ++step_idx) {
+        const float v = ax_load(x, base + col);
+        xbuf[col] = v;
+        switch (step_idx & 3u) {
+            case 0u: sq0 = fmaf(v, v, sq0); break;
+            case 1u: sq1 = fmaf(v, v, sq1); break;
+            case 2u: sq2 = fmaf(v, v, sq2); break;
+            default: sq3 = fmaf(v, v, sq3); break;
+        }
+    }
+    const float total_sq = ax_block_sum<DEC_NT>((sq0 + sq1) + (sq2 + sq3), smem);
+    const float inv_rms = 1.0f / sqrtf(total_sq / (float)D + eps);
+    if (tid == 0u && inv_rms_out != nullptr) {
+        inv_rms_out[row] = inv_rms;
+    }
+
+    for (ax_u32 col = tid; col < D; col += DEC_NT) {
+        const float wf = (w != nullptr) ? (plus_one ? (1.0f + w[col]) : w[col]) : 1.0f;
+        xbuf[col] = (xbuf[col] * inv_rms) * wf;
+    }
+    AX_SYNC();
+
+    const ax_u32 half_d = D >> 1;
+    const ax_u32 half_hd = head_dim >> 1;
+    const ax_u64 cs_base = (ax_u64)row * (ax_u64)half_hd;
+    for (ax_u32 pair = tid; pair < half_d; pair += DEC_NT) {
+        const ax_u32 in_head_pair = pair % half_hd;
+        const float c = cos_tab[cs_base + in_head_pair];
+        const float s = sin_tab[cs_base + in_head_pair];
+        const float z0 = xbuf[2u * pair];
+        const float z1 = xbuf[2u * pair + 1u];
+        ax_store(y_out, base + 2u * pair,      z0 * c - z1 * s);
+        ax_store(y_out, base + 2u * pair + 1u, z1 * c + z0 * s);
+    }
+}
+
+template <typename TX>
+AX_DEV void wan_rmsnorm_rope3d_bwd_impl(
+    const TX *dy,
+    const TX *x,
+    const float *w,
+    const float *inv_rms_in,
+    const float *cos_tab,
+    const float *sin_tab,
+    TX *dx_out,
+    float *dw_partial,
+    ax_u32 B,
+    ax_u32 T,
+    ax_u32 D,
+    ax_u32 head_dim,
+    float eps,
+    ax_u32 flags
+) {
+    const ax_u32 row = AX_BID_X;
+    const ax_u32 rows = B * T;
+    if (row >= rows || D == 0u || head_dim < 2u || (D & 1u) != 0u || (head_dim & 1u) != 0u) return;
+
+    float *smem = ax_smem();
+    float *xbuf = smem + DEC_NT;
+    float *dzbuf = xbuf + D;
+    const ax_u32 tid = AX_TID;
+    const ax_u64 base = (ax_u64)row * (ax_u64)D;
+    const bool plus_one = (flags & RES_RMS_PLUS_ONE_WEIGHT) != 0u;
+
+    const ax_u32 half_d = D >> 1;
+    const ax_u32 half_hd = head_dim >> 1;
+    const ax_u64 cs_base = (ax_u64)row * (ax_u64)half_hd;
+
+    // 1. Inverse interleaved 3D-M RoPE on upstream gradient dy -> dzbuf
+    for (ax_u32 pair = tid; pair < half_d; pair += DEC_NT) {
+        const ax_u32 in_head_pair = pair % half_hd;
+        const float c = cos_tab[cs_base + in_head_pair];
+        const float s = sin_tab[cs_base + in_head_pair];
+        const float gy0 = ax_load(dy, base + 2u * pair);
+        const float gy1 = ax_load(dy, base + 2u * pair + 1u);
+        dzbuf[2u * pair]      = gy0 * c + gy1 * s;
+        dzbuf[2u * pair + 1u] = gy1 * c - gy0 * s;
+    }
+
+    // 2. Load x and compute/load inv_rms
+    float sq0 = 0.0f, sq1 = 0.0f;
+    ax_u32 step_idx = 0u;
+    for (ax_u32 col = tid; col < D; col += DEC_NT, ++step_idx) {
+        const float xv = ax_load(x, base + col);
+        xbuf[col] = xv;
+        if (inv_rms_in == nullptr) {
+            if (step_idx & 1u) sq1 = fmaf(xv, xv, sq1);
+            else sq0 = fmaf(xv, xv, sq0);
+        }
+    }
+    AX_SYNC();
+
+    const float inv_rms = (inv_rms_in != nullptr)
+        ? inv_rms_in[row]
+        : (1.0f / sqrtf(ax_block_sum<DEC_NT>(sq0 + sq1, smem) / (float)D + eps));
+
+    // 3. Compute dot_gx = sum_j(dz[j] * wf[j] * x[j])
+    float dot0 = 0.0f, dot1 = 0.0f;
+    step_idx = 0u;
+    for (ax_u32 col = tid; col < D; col += DEC_NT, ++step_idx) {
+        const float wf = (w != nullptr) ? (plus_one ? (1.0f + w[col]) : w[col]) : 1.0f;
+        const float term = (dzbuf[col] * wf) * xbuf[col];
+        if (step_idx & 1u) dot1 += term;
+        else dot0 += term;
+    }
+    const float dot_gx = ax_block_sum<DEC_NT>(dot0 + dot1, smem);
+    const float coeff = (inv_rms * inv_rms) / (float)D * dot_gx;
+
+    for (ax_u32 col = tid; col < D; col += DEC_NT) {
+        const float wf = (w != nullptr) ? (plus_one ? (1.0f + w[col]) : w[col]) : 1.0f;
+        const float xv = xbuf[col];
+        const float dzv = dzbuf[col];
+        if (dw_partial != nullptr) {
+            dw_partial[base + col] = dzv * (xv * inv_rms);
+        }
+        ax_store(dx_out, base + col, inv_rms * (dzv * wf - xv * coeff));
+    }
+}
+
 #define DEC_OPS_INSTANTIATE(SFX, TX) \
 AX_KERNEL void AX_BOUNDS(DEC_NT) layernorm_2p_##SFX( \
     const TX *src, const TX *alpha, const TX *beta, TX *dst, \
@@ -805,4 +960,18 @@ AX_KERNEL void AX_BOUNDS(DEC_NT) rope_kv_write_indirect_##SFX( \
         d_kv_pos, d_rope_pos, pos_stride, B, T, Hq, Hkv, D, rot, \
         q_sb, q_sh, q_st, qo_sb, qo_sh, qo_st, k_sb, k_sh, k_st, v_sb, v_sh, v_st, \
         kc_sb, kc_sh, kc_ss, cos_st, eps, mscale, flags); \
+} \
+AX_KERNEL void AX_BOUNDS(DEC_NT) wan_rmsnorm_rope3d_fwd_##SFX( \
+    const TX *x, const float *w, const float *cos_tab, const float *sin_tab, \
+    TX *y_out, float *inv_rms_out, ax_u32 B, ax_u32 T, ax_u32 D, ax_u32 head_dim, \
+    float eps, ax_u32 flags) { \
+    wan_rmsnorm_rope3d_fwd_impl<TX>(x, w, cos_tab, sin_tab, y_out, inv_rms_out, \
+        B, T, D, head_dim, eps, flags); \
+} \
+AX_KERNEL void AX_BOUNDS(DEC_NT) wan_rmsnorm_rope3d_bwd_##SFX( \
+    const TX *dy, const TX *x, const float *w, const float *inv_rms_in, \
+    const float *cos_tab, const float *sin_tab, TX *dx_out, float *dw_partial, \
+    ax_u32 B, ax_u32 T, ax_u32 D, ax_u32 head_dim, float eps, ax_u32 flags) { \
+    wan_rmsnorm_rope3d_bwd_impl<TX>(dy, x, w, inv_rms_in, cos_tab, sin_tab, \
+        dx_out, dw_partial, B, T, D, head_dim, eps, flags); \
 }

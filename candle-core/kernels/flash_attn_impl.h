@@ -1048,3 +1048,405 @@ AX_DEV void fa_tile_bt_varlen_impl(
     FA2_TILESP(Q, KV, TQ, TKV)                                                                     \
     FA3_TILES(Q, KV, TQ, TKV)                                                                      \
     FA3_TILESP(Q, KV, TQ, TKV)
+
+// ---------------------------------------------------------------------------
+// K4: FlashMask-3 4-Vector 8-Int Tile-Skip + kv_log_mass Tail Bias + LSE Export Forward
+//
+// `tile_bounds` (optional, 8 ints per KV tile of width BC):
+//   [0]=lts_min, [1]=lts_max, [2]=lte_min, [3]=lte_max,
+//   [4]=uts_min, [5]=uts_max, [6]=ute_min, [7]=ute_max
+// `kv_log_mass` (optional, Lk floats): adds ln(|H_c|) to logit for perforated hole clusters.
+// `lse_out` (optional, B * Lq * Hq floats): writes m + log(l) at `(b * Lq + i) * Hq + h`.
+// ---------------------------------------------------------------------------
+template <typename TQ, typename TKV, int BR, int BC, int DMAX>
+AX_DEV void fa_tile_flashmask_impl(
+    const TQ *q, const TKV *k, const TKV *v, TQ *o, float *lse_out,
+    const int *lts, const int *lte, const int *uts, const int *ute,
+    const int *tile_bounds, const float *kv_log_mass,
+    ax_u32 Lq, ax_u32 Lk, ax_u32 Hq, ax_u32 Hkv, ax_u32 D,
+    ax_u64 q_sb, ax_u64 q_ss, ax_u64 q_sh,
+    ax_u64 k_sb, ax_u64 k_ss, ax_u64 k_sh,
+    ax_u64 v_sb, ax_u64 v_ss, ax_u64 v_sh,
+    float scale, float softcap
+) {
+    const int TPR = FA_NT / BR;
+    const int NACC = DMAX / TPR;
+    const ax_u32 DP = D + 1;
+    float *sm = ax_smem();
+    float *Qs = sm;
+    float *KVs = Qs + BR * DP;
+    float *S = KVs + BC * DP;
+    const ax_u32 t = AX_TID;
+    const ax_u32 r = t / TPR;
+    const ax_u32 lane = t % TPR;
+    const ax_u32 h = AX_BID_Y;
+    const ax_u32 b = AX_BID_Z;
+    const ax_u32 hk = h / (Hq / Hkv);
+    const TQ *qb = q + (ax_u64)b * q_sb + (ax_u64)h * q_sh;
+    const TKV *kb_ = k + (ax_u64)b * k_sb + (ax_u64)hk * k_sh;
+    const TKV *vb_ = v + (ax_u64)b * v_sb + (ax_u64)hk * v_sh;
+    const bool has_4vec = (lts != nullptr) && (lte != nullptr) && (uts != nullptr) && (ute != nullptr);
+
+    for (ax_u64 tile = AX_BID_X; (long long)(tile * BR) < (long long)Lq; tile += AX_NBLK_X) {
+        const long long i0 = (long long)tile * BR;
+        const long long qe = ax_min_ll(i0 + BR, (long long)Lq);
+        AX_SYNC();
+        for (ax_u32 idx = t; idx < BR * D; idx += FA_NT) {
+            const ax_u32 rr = idx / D, d = idx % D;
+            const long long ii = i0 + rr;
+            Qs[rr * DP + d] = ii < (long long)Lq ? scale * ax_load(qb, (ax_u64)ii * q_ss + d) : 0.0f;
+        }
+        const long long i = i0 + r;
+        float m = -AX_INF, l = 0.0f;
+        float acc[NACC];
+        AX_UNROLL
+        for (int a = 0; a < NACC; ++a) acc[a] = 0.0f;
+
+        for (ax_u32 kt_idx = 0u; (long long)kt_idx * BC < (long long)Lk; ++kt_idx) {
+            const long long kt = (long long)kt_idx * BC;
+            bool skip_tile = false;
+            bool unmasked_tile = (i0 + BR <= (long long)Lq) && (kt + BC <= (long long)Lk) && !has_4vec;
+            if (tile_bounds != nullptr) {
+                const int *tb = tile_bounds + (ax_u64)kt_idx * 8u;
+                const bool l_cover = (tb[1] <= (int)i0) && ((int)qe <= tb[2]);
+                const bool u_cover = (tb[5] <= (int)i0) && ((int)qe <= tb[6]);
+                if (l_cover || u_cover) {
+                    skip_tile = true;
+                } else if ((i0 + BR <= (long long)Lq) && (kt + BC <= (long long)Lk)) {
+                    const bool l_disj = (tb[3] <= (int)i0) || (tb[0] >= (int)qe);
+                    const bool u_disj = (tb[7] <= (int)i0) || (tb[4] >= (int)qe);
+                    unmasked_tile = l_disj && u_disj;
+                }
+            }
+            if (skip_tile) {
+                continue;
+            }
+            AX_SYNC();
+            for (ax_u32 idx = t; idx < BC * D; idx += FA_NT) {
+                const ax_u32 c = idx / D, d = idx % D;
+                const long long j = kt + c;
+                KVs[c * DP + d] = j < (long long)Lk ? ax_load(kb_, (ax_u64)j * k_ss + d) : 0.0f;
+            }
+            AX_SYNC();
+            if (unmasked_tile) {
+                for (ax_u32 idx = t; idx < BR * BC; idx += FA_NT) {
+                    const ax_u32 rr = idx / BC, c = idx % BC;
+                    const float *qr = Qs + rr * DP;
+                    const float *kr = KVs + c * DP;
+                    float dot = 0.0f;
+                    for (ax_u32 d = 0; d < D; ++d) dot += qr[d] * kr[d];
+                    if (kv_log_mass != nullptr) dot += kv_log_mass[kt + c];
+                    if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap);
+                    S[idx] = dot;
+                }
+            } else {
+                for (ax_u32 idx = t; idx < BR * BC; idx += FA_NT) {
+                    const ax_u32 rr = idx / BC, c = idx % BC;
+                    const long long ii = i0 + rr, j = kt + c;
+                    float s = -AX_INF;
+                    if (ii < (long long)Lq && j < (long long)Lk) {
+                        bool masked = false;
+                        if (has_4vec) {
+                            const int q_i = (int)ii;
+                            masked = (lts[j] <= q_i && q_i < lte[j]) || (uts[j] <= q_i && q_i < ute[j]);
+                        }
+                        if (!masked) {
+                            const float *qr = Qs + rr * DP;
+                            const float *kr = KVs + c * DP;
+                            float dot = 0.0f;
+                            for (ax_u32 d = 0; d < D; ++d) dot += qr[d] * kr[d];
+                            if (kv_log_mass != nullptr) dot += kv_log_mass[j];
+                            s = (softcap > 0.0f) ? (softcap * tanhf(dot / softcap)) : dot;
+                        }
+                    }
+                    S[idx] = s;
+                }
+            }
+            AX_SYNC();
+            for (ax_u32 idx = t; idx < BC * D; idx += FA_NT) {
+                const ax_u32 c = idx / D, d = idx % D;
+                const long long j = kt + c;
+                KVs[c * DP + d] = j < (long long)Lk ? ax_load(vb_, (ax_u64)j * v_ss + d) : 0.0f;
+            }
+            float mt = -AX_INF;
+            for (int c = 0; c < BC; ++c) mt = fmaxf(mt, S[r * BC + c]);
+            const float m_new = fmaxf(m, mt);
+            AX_SYNC();
+            for (int c = lane; c < BC; c += TPR) {
+                const float s = S[r * BC + c];
+                S[r * BC + c] = s == -AX_INF ? 0.0f : expf(s - m_new);
+            }
+            AX_SYNC();
+            const float alpha = m == -AX_INF ? 0.0f : expf(m - m_new);
+            float lt = 0.0f;
+            for (int c = 0; c < BC; ++c) lt += S[r * BC + c];
+            l = l * alpha + lt;
+            AX_UNROLL
+            for (int a = 0; a < NACC; ++a) acc[a] *= alpha;
+            for (int c = 0; c < BC; ++c) {
+                const float p = S[r * BC + c];
+                if (p != 0.0f) {
+                    const float *vr = KVs + c * DP;
+                    AX_UNROLL
+                    for (int a = 0; a < NACC; ++a) {
+                        const ax_u32 d = lane + a * TPR;
+                        if (d < D) acc[a] += p * vr[d];
+                    }
+                }
+            }
+            m = m_new;
+        }
+        if (i < (long long)Lq) {
+            const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+            const ax_u64 orow = ((ax_u64)b * Lq + (ax_u64)i) * Hq + h;
+            AX_UNROLL
+            for (int a = 0; a < NACC; ++a) {
+                const ax_u32 d = lane + a * TPR;
+                if (d < D) ax_store(o, orow * D + d, acc[a] * inv);
+            }
+            if (lse_out != nullptr && lane == 0u) {
+                lse_out[orow] = l > 0.0f ? (m + logf(l)) : -AX_INF;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// K6: LSE-Reusing KV-Column-Parallel 2-Pass FlashAttention Backward
+//
+// Pass 1 (`fa_bwd_preprocess_impl`):
+//   delta[(b * Lq + i) * Hq + h] = sum_d dO[(b * Lq + i) * Hq + h, d] * O[(b * Lq + i) * Hq + h, d]
+//   Grid: (B * Lq * Hq, 1, 1), Block: (FA_NT = 128, 1, 1), SMEM: FA_NT * 4 B.
+//
+// Pass 2 (`fa_bwd_kv_tile_impl`):
+//   Grid: (ceil(Lk / BC), Hkv, B), Block: (FA_NT = 128, 1, 1), BR = 16, BC = 16, DMAX = 128.
+//   Iterates Q heads sharing hk inside the workgroup so dK / dV need ZERO atomics,
+//   while dQ accumulates atomically via `ax_atomic_add_f32` into F32 `dq_out`.
+// ---------------------------------------------------------------------------
+template <typename T>
+AX_DEV void fa_bwd_preprocess_impl(
+    const T *o, const T *do_, float *delta_out, ax_u32 total_rows, ax_u32 D
+) {
+    float *sm = ax_smem();
+    const ax_u32 row = AX_BID_X;
+    if (row >= total_rows) return;
+    const ax_u64 base = (ax_u64)row * (ax_u64)D;
+    float acc = 0.0f;
+    for (ax_u32 d = AX_TID; d < D; d += FA_NT) {
+        acc = fmaf(ax_load(o, base + d), ax_load(do_, base + d), acc);
+    }
+    const float sum = ax_block_sum<FA_NT>(acc, sm);
+    if (AX_TID == 0u) {
+        delta_out[row] = sum;
+    }
+}
+
+template <typename T, int BR, int BC, int DMAX>
+AX_DEV void fa_bwd_kv_tile_impl(
+    const T *q, const T *k, const T *v, const T *do_,
+    const float *lse, const float *delta,
+    float *dq_out, T *dk_out, T *dv_out,
+    const int *lts, const int *lte, const int *uts, const int *ute,
+    const int *tile_bounds, const float *kv_log_mass,
+    ax_u32 Lq, ax_u32 Lk, ax_u32 Hq, ax_u32 Hkv, ax_u32 D,
+    ax_u64 q_sb, ax_u64 q_ss, ax_u64 q_sh,
+    ax_u64 k_sb, ax_u64 k_ss, ax_u64 k_sh,
+    ax_u64 v_sb, ax_u64 v_ss, ax_u64 v_sh,
+    float scale
+) {
+    // Requires FA_NT = 128, BR = 16, BC = 16 -> 8 lanes per Q row & 8 lanes per K row.
+    constexpr int TPR = FA_NT / BR;
+    constexpr int KPR = FA_NT / BC;
+    constexpr int E = DMAX / KPR;
+    constexpr int EQ = DMAX / TPR;
+    const ax_u32 DP = D + 1;
+    float *sm = ax_smem();
+    float *K_sm = sm;              // BC * DP
+    float *V_sm = K_sm + BC * DP;  // BC * DP
+    float *Q_sm = V_sm + BC * DP;  // BR * DP
+    float *dO_sm = Q_sm + BR * DP; // BR * DP
+    float *P_sm = dO_sm + BR * DP; // BR * BC
+    float *dS_sm = P_sm + BR * BC; // BR * BC
+
+    const ax_u32 t = AX_TID;
+    const ax_u32 kr = t / KPR;
+    const ax_u32 kl = t % KPR;
+    const ax_u32 qr = t / TPR;
+    const ax_u32 ql = t % TPR;
+    const ax_u32 kt_idx = AX_BID_X;
+    const ax_u32 hk = AX_BID_Y;
+    const ax_u32 b = AX_BID_Z;
+    const long long kt = (long long)kt_idx * BC;
+    if (kt >= (long long)Lk || hk >= Hkv) return;
+
+    const ax_u32 group = Hq / Hkv;
+    const T *kb = k + (ax_u64)b * k_sb + (ax_u64)hk * k_sh;
+    const T *vb = v + (ax_u64)b * v_sb + (ax_u64)hk * v_sh;
+    const bool has_4vec = (lts != nullptr) && (lte != nullptr) && (uts != nullptr) && (ute != nullptr);
+
+    AX_SYNC();
+    for (ax_u32 idx = t; idx < BC * D; idx += FA_NT) {
+        const ax_u32 c = idx / D, d = idx % D;
+        const long long j = kt + c;
+        K_sm[c * DP + d] = j < (long long)Lk ? ax_load(kb, (ax_u64)j * k_ss + d) : 0.0f;
+        V_sm[c * DP + d] = j < (long long)Lk ? ax_load(vb, (ax_u64)j * v_ss + d) : 0.0f;
+    }
+    AX_SYNC();
+
+    float dk_acc[E], dv_acc[E];
+    AX_UNROLL
+    for (int e = 0; e < E; ++e) {
+        dk_acc[e] = 0.0f;
+        dv_acc[e] = 0.0f;
+    }
+
+    for (ax_u32 g = 0u; g < group; ++g) {
+        const ax_u32 h = hk * group + g;
+        const T *qb = q + (ax_u64)b * q_sb + (ax_u64)h * q_sh;
+        for (long long qt = 0; qt < (long long)Lq; qt += BR) {
+            const long long qe = ax_min_ll(qt + BR, (long long)Lq);
+            if (tile_bounds != nullptr) {
+                const int *tb = tile_bounds + (ax_u64)kt_idx * 8u;
+                const bool l_cover = (tb[1] <= (int)qt) && ((int)qe <= tb[2]);
+                const bool u_cover = (tb[5] <= (int)qt) && ((int)qe <= tb[6]);
+                if (l_cover || u_cover) {
+                    continue;
+                }
+            }
+            AX_SYNC();
+            for (ax_u32 idx = t; idx < BR * D; idx += FA_NT) {
+                const ax_u32 rr = idx / D, d = idx % D;
+                const long long ii = qt + rr;
+                if (ii < (long long)Lq) {
+                    Q_sm[rr * DP + d] = ax_load(qb, (ax_u64)ii * q_ss + d);
+                    const ax_u64 do_row = ((ax_u64)b * Lq + (ax_u64)ii) * Hq + h;
+                    dO_sm[rr * DP + d] = ax_load(do_, do_row * D + d);
+                } else {
+                    Q_sm[rr * DP + d] = 0.0f;
+                    dO_sm[rr * DP + d] = 0.0f;
+                }
+            }
+            AX_SYNC();
+
+            for (ax_u32 idx = t; idx < BR * BC; idx += FA_NT) {
+                const ax_u32 rr = idx / BC, c = idx % BC;
+                const long long ii = qt + rr, j = kt + c;
+                float p = 0.0f;
+                float ds = 0.0f;
+                if (ii < (long long)Lq && j < (long long)Lk) {
+                    bool masked = false;
+                    if (has_4vec) {
+                        const int q_i = (int)ii;
+                        masked = (lts[j] <= q_i && q_i < lte[j]) || (uts[j] <= q_i && q_i < ute[j]);
+                    }
+                    const ax_u64 orow = ((ax_u64)b * Lq + (ax_u64)ii) * Hq + h;
+                    const float row_lse = lse[orow];
+                    if (!masked && row_lse > -1e30f) {
+                        const float *q_r = Q_sm + rr * DP;
+                        const float *k_c = K_sm + c * DP;
+                        const float *do_r = dO_sm + rr * DP;
+                        const float *v_c = V_sm + c * DP;
+                        float dot = 0.0f;
+                        float dp = 0.0f;
+                        for (ax_u32 d = 0; d < D; ++d) {
+                            dot += q_r[d] * k_c[d];
+                            dp += do_r[d] * v_c[d];
+                        }
+                        float sc = dot * scale;
+                        if (kv_log_mass != nullptr) sc += kv_log_mass[j];
+                        p = expf(sc - row_lse);
+                        ds = p * (dp - delta[orow]);
+                    }
+                }
+                P_sm[idx] = p;
+                dS_sm[idx] = ds;
+            }
+            AX_SYNC();
+
+            if (kt + kr < (long long)Lk) {
+                AX_UNROLL
+                for (int e = 0; e < E; ++e) {
+                    const ax_u32 d = kl + e * KPR;
+                    if (d < D) {
+                        float dv_sum = 0.0f, dk_sum = 0.0f;
+                        for (int rr = 0; rr < BR; ++rr) {
+                            dv_sum += P_sm[rr * BC + kr] * dO_sm[rr * DP + d];
+                            dk_sum += dS_sm[rr * BC + kr] * Q_sm[rr * DP + d];
+                        }
+                        dv_acc[e] += dv_sum;
+                        dk_acc[e] += scale * dk_sum;
+                    }
+                }
+            }
+
+            if (qt + qr < (long long)Lq) {
+                const ax_u64 orow = ((ax_u64)b * Lq + (ax_u64)(qt + qr)) * Hq + h;
+                AX_UNROLL
+                for (int e = 0; e < EQ; ++e) {
+                    const ax_u32 d = ql + e * TPR;
+                    if (d < D) {
+                        float dq_sum = 0.0f;
+                        for (int c = 0; c < BC; ++c) {
+                            dq_sum += dS_sm[qr * BC + c] * K_sm[c * DP + d];
+                        }
+                        ax_atomic_add_f32(dq_out + orow * D + d, scale * dq_sum);
+                    }
+                }
+            }
+        }
+    }
+
+    const long long gj = kt + kr;
+    if (gj < (long long)Lk) {
+        T *dkb = dk_out + (ax_u64)b * k_sb + (ax_u64)hk * k_sh + (ax_u64)gj * k_ss;
+        T *dvb = dv_out + (ax_u64)b * v_sb + (ax_u64)hk * v_sh + (ax_u64)gj * v_ss;
+        AX_UNROLL
+        for (int e = 0; e < E; ++e) {
+            const ax_u32 d = kl + e * KPR;
+            if (d < D) {
+                ax_store(dkb, d, dk_acc[e]);
+                ax_store(dvb, d, dv_acc[e]);
+            }
+        }
+    }
+}
+
+#define FA_FLASHMASK_KERNEL(NAME, TQ, TKV, BR, BC, DMAX)                                           \
+    AX_KERNEL void AX_BOUNDS(FA_NT) NAME(                                                          \
+        const TQ *q, const TKV *k, const TKV *v, TQ *o, float *lse_out,                            \
+        const int *lts, const int *lte, const int *uts, const int *ute,                            \
+        const int *tile_bounds, const float *kv_log_mass,                                          \
+        ax_u32 Lq, ax_u32 Lk, ax_u32 Hq, ax_u32 Hkv, ax_u32 D,                                     \
+        ax_u64 q_sb, ax_u64 q_ss, ax_u64 q_sh,                                                     \
+        ax_u64 k_sb, ax_u64 k_ss, ax_u64 k_sh,                                                     \
+        ax_u64 v_sb, ax_u64 v_ss, ax_u64 v_sh,                                                     \
+        float scale, float softcap) {                                                              \
+        fa_tile_flashmask_impl<TQ, TKV, BR, BC, DMAX>(                                             \
+            q, k, v, o, lse_out, lts, lte, uts, ute, tile_bounds, kv_log_mass,                     \
+            Lq, Lk, Hq, Hkv, D, q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,              \
+            scale, softcap);                                                                       \
+    }
+
+#define FA_BWD_PREP_KERNEL(NAME, T)                                                                \
+    AX_KERNEL void AX_BOUNDS(FA_NT) NAME(                                                          \
+        const T *o, const T *do_, float *delta_out, ax_u32 total_rows, ax_u32 D) {                 \
+        fa_bwd_preprocess_impl<T>(o, do_, delta_out, total_rows, D);                               \
+    }
+
+#define FA_BWD_KV_KERNEL(NAME, T, BR, BC, DMAX)                                                    \
+    AX_KERNEL void AX_BOUNDS(FA_NT) NAME(                                                          \
+        const T *q, const T *k, const T *v, const T *do_,                                          \
+        const float *lse, const float *delta,                                                      \
+        float *dq_out, T *dk_out, T *dv_out,                                                       \
+        const int *lts, const int *lte, const int *uts, const int *ute,                            \
+        const int *tile_bounds, const float *kv_log_mass,                                          \
+        ax_u32 Lq, ax_u32 Lk, ax_u32 Hq, ax_u32 Hkv, ax_u32 D,                                     \
+        ax_u64 q_sb, ax_u64 q_ss, ax_u64 q_sh,                                                     \
+        ax_u64 k_sb, ax_u64 k_ss, ax_u64 k_sh,                                                     \
+        ax_u64 v_sb, ax_u64 v_ss, ax_u64 v_sh,                                                     \
+        float scale) {                                                                             \
+        fa_bwd_kv_tile_impl<T, BR, BC, DMAX>(                                                      \
+            q, k, v, do_, lse, delta, dq_out, dk_out, dv_out,                                      \
+            lts, lte, uts, ute, tile_bounds, kv_log_mass,                                          \
+            Lq, Lk, Hq, Hkv, D, q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh, scale);      \
+    }

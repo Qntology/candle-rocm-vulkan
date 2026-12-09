@@ -28,3 +28,16 @@ FA_TILE_BT_KERNEL(fa_bt_d256_f16, ax_f16, ax_f16, 8, 16, 256)
 FA_TILE_BT_KERNEL(fa_bt_d64_bf16, ax_bf16, ax_bf16, 32, 32, 64)
 FA_TILE_BT_KERNEL(fa_bt_d128_bf16, ax_bf16, ax_bf16, 16, 32, 128)
 FA_TILE_BT_KERNEL(fa_bt_d256_bf16, ax_bf16, ax_bf16, 8, 16, 256)
+
+// K4 & K6: FlashMask-3 4-Vector + kv_log_mass Forward & LSE-Reusing Backward
+FA_FLASHMASK_KERNEL(fa_fm_d128_f32, float, float, 16, 32, 128)
+FA_FLASHMASK_KERNEL(fa_fm_d128_f16, ax_f16, ax_f16, 16, 32, 128)
+FA_FLASHMASK_KERNEL(fa_fm_d128_bf16, ax_bf16, ax_bf16, 16, 32, 128)
+
+FA_BWD_PREP_KERNEL(fa_bwd_prep_f32, float)
+FA_BWD_PREP_KERNEL(fa_bwd_prep_f16, ax_f16)
+FA_BWD_PREP_KERNEL(fa_bwd_prep_bf16, ax_bf16)
+
+FA_BWD_KV_KERNEL(fa_bwd_d128_f32, float, 16, 16, 128)
+FA_BWD_KV_KERNEL(fa_bwd_d128_f16, ax_f16, 16, 16, 128)
+FA_BWD_KV_KERNEL(fa_bwd_d128_bf16, ax_bf16, 16, 16, 128)

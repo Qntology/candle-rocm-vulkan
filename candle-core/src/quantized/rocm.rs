@@ -11,10 +11,26 @@ use std::ffi::c_void;
 
 /// Inputs with at most this many rows use the fused dequantize + mat-vec kernel.
 const QMV_MAX_ROWS: usize = 8;
-/// Default upper bound for the temporary weight tile used by the dequantize + gemm path (32 MiB,
-/// matching CUDA's W8A16 tile budget). Can be overridden via `CANDLE_ROCM_DEQUANT_TILE_MB` (or
-/// `CANDLE_W8A16_DEQUANT_TILE_MB`).
-const DEFAULT_DEQUANT_TILE_BYTES: usize = 32 << 20;
+/// Crossover row count switching between fused on-chip tile16 GEMM (`K1a`) and the
+/// `52.50 MiB` ping-pong dequant + FP16/F32 GEMM path (`K1b/K1c`). Override via
+/// `CANDLE_ROCM_QMM_CROSSOVER`.
+const DEFAULT_QMM_CROSSOVER_ROWS: usize = 192;
+/// Default upper bound for the temporary weight tile used by the dequantize + gemm path
+/// (`52.50 MiB` ping-pong budget: fits `8960 * 1536 * 2` F16 FFN projection in one pass,
+/// leaving headroom for double-buffered async staging). Can be overridden via
+/// `CANDLE_ROCM_DEQUANT_TILE_MB` or `CANDLE_W8A16_DEQUANT_TILE_MB`.
+const DEFAULT_DEQUANT_TILE_BYTES: usize = 52_500_000;
+
+fn qmm_tile16_max_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("CANDLE_ROCM_QMM_CROSSOVER")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&r| r > QMV_MAX_ROWS)
+            .unwrap_or(DEFAULT_QMM_CROSSOVER_ROWS)
+    })
+}
 
 fn dequant_tile_bytes() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -426,9 +442,9 @@ impl QRocmStorage {
                         )?;
                         return Ok((RocmStorage::new(out, in_dtype, self.device.clone()), dst_shape));
                     }
-                } else if rows <= 64 {
-                    // Tier 2 (8 < rows <= 64): on-chip fused tile GEMM (BM=16, BN=4/block),
-                    // avoiding 32 MiB HBM dequant staging for medium batches & speculative verify.
+                } else if rows <= qmm_tile16_max_rows() {
+                    // Tier 2 (8 < rows <= 192): on-chip fused tile GEMM (BM=16, BN=4/block),
+                    // avoiding HBM dequant staging below M_crossover = 192.
                     let fname = format!("w8a16_tile16_{q_sfx}_{x_sfx}");
                     if let Ok(func) = self.device.get_func(Module::W8A16, &fname) {
                         let out = self.device.alloc(rows * n * esz)?;
@@ -825,4 +841,19 @@ impl QRocmStorage {
 
 pub fn load_quantized(device: &RocmDevice, dtype: GgmlDType, data: &[u8]) -> Result<QStorage> {
     Ok(QStorage::Rocm(QRocmStorage::from_bytes(device, dtype, data)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_qmm_crossover_and_ping_pong_tile_defaults() {
+        assert_eq!(DEFAULT_QMM_CROSSOVER_ROWS, 192);
+        assert_eq!(DEFAULT_DEQUANT_TILE_BYTES, 52_500_000);
+        // Full Wan2.1 FFN projection 8960 x 1536 in F16 = 27,525,120 bytes <= 52.50 MiB single pass
+        assert!(8960usize * 1536usize * 2usize <= DEFAULT_DEQUANT_TILE_BYTES);
+        assert_eq!(qmm_tile16_max_rows(), 192);
+        assert_eq!(dequant_tile_bytes(), 52_500_000);
+    }
 }

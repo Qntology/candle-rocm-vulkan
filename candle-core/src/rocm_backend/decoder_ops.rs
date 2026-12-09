@@ -442,4 +442,117 @@ impl RocmStorage {
         }
         Ok(Self::new(q_out, dtype, dev.clone()))
     }
+
+    /// Fused whole-dim `WanRMSNorm(D)` + interleaved 3D-M RoPE forward on ROCm (`K2`).
+    /// Avoids the per-head QK-Norm distortion (`~36.2%` relative L2 error) on `WanSelfAttention`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_rmsnorm_rope3d_fwd(
+        &self,
+        x_off: usize,
+        w: Option<(&Self, usize)>,
+        cos_tab: &Self,
+        cos_off: usize,
+        sin_tab: &Self,
+        sin_off: usize,
+        b: usize,
+        t: usize,
+        d: usize,
+        head_dim: usize,
+        eps: f32,
+        plus_one: bool,
+    ) -> Result<(Self, Self)> {
+        let dtype = self.dtype;
+        let sfx = sfx(dtype)?;
+        let dev = &self.device;
+        let rows = b * t;
+        let y_buf = dev.alloc((rows * d).max(1) * esz(dtype))?;
+        let inv_buf = dev.alloc(rows.max(1) * 4)?;
+        if rows > 0 && d > 0 {
+            let func = dev.get_func(Module::DecoderOps, &format!("wan_rmsnorm_rope3d_fwd_{sfx}"))?;
+            let flags = if plus_one { RES_RMS_PLUS_ONE_WEIGHT } else { 0 };
+            let mut la = LaunchArgs::new();
+            la.ptr(self.ptr_at(x_off))
+                .ptr(w.map(|(ws, off)| ws.ptr_at(off)).unwrap_or(null()))
+                .ptr(cos_tab.ptr_at(cos_off))
+                .ptr(sin_tab.ptr_at(sin_off))
+                .ptr(y_buf.as_ptr())
+                .ptr(inv_buf.as_ptr())
+                .u32(b as u32)
+                .u32(t as u32)
+                .u32(d as u32)
+                .u32(head_dim as u32)
+                .f32(eps)
+                .u32(flags);
+            dev.launch(
+                func,
+                (rows as u32, 1, 1),
+                (DEC_NT, 1, 1),
+                dop::wan_rmsnorm_rope3d_fwd_smem_bytes(d),
+                &mut la,
+            )?;
+        }
+        Ok((
+            Self::new(y_buf, dtype, dev.clone()),
+            Self::new(inv_buf, DType::F32, dev.clone()),
+        ))
+    }
+
+    /// Fused whole-dim `WanRMSNorm(D)` + interleaved 3D-M RoPE backward on ROCm (`K7`).
+    /// Returns `(dx, dw_partial [rows, D])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_rmsnorm_rope3d_bwd(
+        &self,
+        dy_off: usize,
+        x: &Self,
+        x_off: usize,
+        w: Option<(&Self, usize)>,
+        inv_rms: Option<(&Self, usize)>,
+        cos_tab: &Self,
+        cos_off: usize,
+        sin_tab: &Self,
+        sin_off: usize,
+        b: usize,
+        t: usize,
+        d: usize,
+        head_dim: usize,
+        eps: f32,
+        plus_one: bool,
+    ) -> Result<(Self, Self)> {
+        let dtype = self.dtype;
+        let sfx = sfx(dtype)?;
+        let dev = &self.device;
+        let rows = b * t;
+        let dx_buf = dev.alloc((rows * d).max(1) * esz(dtype))?;
+        let dw_part_buf = dev.alloc((rows * d).max(1) * 4)?;
+        if rows > 0 && d > 0 {
+            let func = dev.get_func(Module::DecoderOps, &format!("wan_rmsnorm_rope3d_bwd_{sfx}"))?;
+            let flags = if plus_one { RES_RMS_PLUS_ONE_WEIGHT } else { 0 };
+            let mut la = LaunchArgs::new();
+            la.ptr(self.ptr_at(dy_off))
+                .ptr(x.ptr_at(x_off))
+                .ptr(w.map(|(ws, off)| ws.ptr_at(off)).unwrap_or(null()))
+                .ptr(inv_rms.map(|(is, off)| is.ptr_at(off)).unwrap_or(null()))
+                .ptr(cos_tab.ptr_at(cos_off))
+                .ptr(sin_tab.ptr_at(sin_off))
+                .ptr(dx_buf.as_ptr())
+                .ptr(dw_part_buf.as_ptr())
+                .u32(b as u32)
+                .u32(t as u32)
+                .u32(d as u32)
+                .u32(head_dim as u32)
+                .f32(eps)
+                .u32(flags);
+            dev.launch(
+                func,
+                (rows as u32, 1, 1),
+                (DEC_NT, 1, 1),
+                dop::wan_rmsnorm_rope3d_bwd_smem_bytes(d),
+                &mut la,
+            )?;
+        }
+        Ok((
+            Self::new(dx_buf, dtype, dev.clone()),
+            Self::new(dw_part_buf, DType::F32, dev.clone()),
+        ))
+    }
 }

@@ -377,6 +377,145 @@ fn host_emulated_kernels() {
             assert!(max_rel_err(&out.get_f32("v_cache"), &vc_ref) <= tol);
         }
     }
+
+    // 4) K2 & K7: WanRMSNorm(D=1536) + Interleaved 3D-M RoPE fwd/bwd + finite-diff check
+    {
+        let (b, t, d, head_dim) = (1usize, 4usize, 1536usize, 128usize);
+        let h = d / head_dim; // 12 heads
+        let half_hd = head_dim / 2;
+        let mut x = det(b * t * d, 201);
+        // Inject realistic non-uniform head scale so per-head RMSNorm would distort heavily (~36% L2)
+        for row in 0..(b * t) {
+            for head in 0..h {
+                let scale = 0.25 + (head as f32) * 0.35;
+                for c in 0..head_dim {
+                    x[row * d + head * head_dim + c] *= scale;
+                }
+            }
+        }
+        let w = det(d, 202);
+        let mut cos = vec![0f32; b * t * half_hd];
+        let mut sin = vec![0f32; b * t * half_hd];
+        for row in 0..(b * t) {
+            for p in 0..half_hd {
+                let ang = ((row + 1) as f32) * ((p + 1) as f32) * 0.031;
+                cos[row * half_hd + p] = ang.cos();
+                sin[row * half_hd + p] = ang.sin();
+            }
+        }
+        let eps = 1e-6f32;
+        let (ref_y, ref_inv) =
+            dop::cpu_wan_rmsnorm_rope3d_fwd_f32(&x, Some(&w), &cos, &sin, b, t, d, head_dim, eps, false);
+
+        // Verify per-head RMSNorm diverges dramatically (> 20% relative L2 distortion) vs whole-dim
+        let mut per_head_y = vec![0f32; b * t * d];
+        for row in 0..(b * t) {
+            for head in 0..h {
+                let off = row * d + head * head_dim;
+                let sq: f64 = x[off..off + head_dim].iter().map(|&v| (v as f64) * (v as f64)).sum();
+                let inv = (1.0 / (sq / head_dim as f64 + eps as f64).sqrt()) as f32;
+                let mut z = vec![0f32; head_dim];
+                for c in 0..head_dim {
+                    z[c] = (x[off + c] * inv) * w[head * head_dim + c];
+                }
+                for p in 0..half_hd {
+                    let cv = cos[row * half_hd + p];
+                    let sv = sin[row * half_hd + p];
+                    per_head_y[off + 2 * p] = z[2 * p] * cv - z[2 * p + 1] * sv;
+                    per_head_y[off + 2 * p + 1] = z[2 * p + 1] * cv + z[2 * p] * sv;
+                }
+            }
+        }
+        let num_l2: f64 = ref_y.iter().zip(per_head_y.iter()).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum::<f64>().sqrt();
+        let den_l2: f64 = ref_y.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+        assert!(num_l2 / den_l2 > 0.20, "expected substantial per-head distortion, got {}", num_l2 / den_l2);
+
+        for (dt_idx, dt) in [(0u32, DType::F32), (1, DType::F16), (2, DType::BF16)] {
+            let mut fwd_in = HostArrays::default();
+            fwd_in
+                .str("op", "wan_rmsnorm_rope3d_fwd")
+                .u32("dtype", &[dt_idx])
+                .u32("dims", &[b as u32, t as u32, d as u32, head_dim as u32, 0])
+                .f32("eps", &[eps])
+                .f32("x", &x)
+                .f32("w", &w)
+                .f32("cos", &cos)
+                .f32("sin", &sin);
+            let fwd_out = host_run(bin, &fwd_in);
+            let tol = dtype_tol(dt);
+            assert!(
+                max_rel_err(&fwd_out.get_f32("y"), &ref_y) <= tol,
+                "wan_rmsnorm_rope3d_fwd err > {tol} for {dt:?}"
+            );
+            assert!(max_rel_err(&fwd_out.get_f32("inv_rms"), &ref_inv) <= tol);
+        }
+
+        // Backward + finite-difference verification on F32
+        let dy = det(b * t * d, 203);
+        let (ref_dx, ref_dw) =
+            dop::cpu_wan_rmsnorm_rope3d_bwd_f32(&dy, &x, Some(&w), &cos, &sin, b, t, d, head_dim, eps, false);
+        let mut bwd_in = HostArrays::default();
+        bwd_in
+            .str("op", "wan_rmsnorm_rope3d_bwd")
+            .u32("dtype", &[0])
+            .u32("dims", &[b as u32, t as u32, d as u32, head_dim as u32, 0])
+            .f32("eps", &[eps])
+            .f32("dy", &dy)
+            .f32("x", &x)
+            .f32("w", &w)
+            .f32("inv_rms", &ref_inv)
+            .f32("cos", &cos)
+            .f32("sin", &sin);
+        let bwd_out = host_run(bin, &bwd_in);
+        let got_dx = bwd_out.get_f32("dx");
+        assert!(max_rel_err(&got_dx, &ref_dx) <= 1e-5, "K7 dx mismatch");
+        let dw_part = bwd_out.get_f32("dw_partial");
+        let mut got_dw = vec![0f32; d];
+        for row in 0..(b * t) {
+            for c in 0..d {
+                got_dw[c] += dw_part[row * d + c];
+            }
+        }
+        assert!(max_rel_err(&got_dw, &ref_dw) <= 1e-5, "K7 dw mismatch");
+
+        // Central finite difference check in f64 (avoids f32 catastrophic cancellation in (L(x+h)-L(x-h))/(2h))
+        let eval_loss_f64 = |xv: &[f64]| -> f64 {
+            let mut total = 0.0f64;
+            for row in 0..(b * t) {
+                let base = row * d;
+                let sq: f64 = xv[base..base + d].iter().map(|&v| v * v).sum();
+                let inv_rms = 1.0 / (sq / d as f64 + eps as f64).sqrt();
+                let cs_base = row * half_hd;
+                for pair in 0..(d / 2) {
+                    let c0 = 2 * pair;
+                    let c1 = c0 + 1;
+                    let z0 = xv[base + c0] * inv_rms * (w[c0] as f64);
+                    let z1 = xv[base + c1] * inv_rms * (w[c1] as f64);
+                    let cv = cos[cs_base + (pair % half_hd)] as f64;
+                    let sv = sin[cs_base + (pair % half_hd)] as f64;
+                    let y0 = z0 * cv - z1 * sv;
+                    let y1 = z1 * cv + z0 * sv;
+                    total += y0 * (dy[base + c0] as f64) + y1 * (dy[base + c1] as f64);
+                }
+            }
+            total
+        };
+        let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+        let h_fd = 1e-5f64;
+        for &idx in &[0usize, 13, 129, 767, 1535, d + 42] {
+            let mut xp = x64.clone();
+            let mut xm = x64.clone();
+            xp[idx] += h_fd;
+            xm[idx] -= h_fd;
+            let num_grad = (eval_loss_f64(&xp) - eval_loss_f64(&xm)) / (2.0 * h_fd);
+            assert!(
+                ((got_dx[idx] as f64) - num_grad).abs() <= 1e-5,
+                "K7 finite diff idx={idx}: got={} fd={}",
+                got_dx[idx],
+                num_grad
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

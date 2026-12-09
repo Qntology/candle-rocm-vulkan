@@ -14,6 +14,7 @@
 #pragma once
 
 #if defined(CANDLE_ACCEL_HOST)
+#include <atomic>
 #include <math.h>
 #include "accel_host_emu.h"
 #define AX_KERNEL extern "C"
@@ -247,6 +248,22 @@ AX_DEV float ax_load(const ax_fp8 *p, ax_u64 i) { return ax_e4m3_to_f_fast(p[i].
 AX_DEV void ax_store(float *p, ax_u64 i, float v) { p[i] = v; }
 AX_DEV void ax_store(ax_f16 *p, ax_u64 i, float v) { p[i].b = ax_f2h(v); }
 AX_DEV void ax_store(ax_bf16 *p, ax_u64 i, float v) { p[i].b = ax_f2bf(v); }
+
+AX_DEV void ax_atomic_add_f32(float *addr, float val) {
+#if defined(CANDLE_ACCEL_HOST)
+    std::atomic_ref<ax_u32> ref(*reinterpret_cast<ax_u32 *>(addr));
+    ax_u32 old_bits = ref.load(std::memory_order_relaxed);
+    for (;;) {
+        const float updated = ax_u2f(old_bits) + val;
+        const ax_u32 new_bits = ax_f2u(updated);
+        if (ref.compare_exchange_weak(old_bits, new_bits, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+#else
+    atomicAdd(addr, val);
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Portable 32-lane warp / wave shuffles (CUDA warp32, HIP wave32 & wave64)

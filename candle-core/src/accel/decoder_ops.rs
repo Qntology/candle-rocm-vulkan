@@ -284,6 +284,117 @@ pub fn cpu_res_rmsnorm_f32(
     (r_out, y_out)
 }
 
+/// Shared memory (bytes) for `wan_rmsnorm_rope3d_fwd_*`: `(DEC_NT + D) * 4`.
+pub fn wan_rmsnorm_rope3d_fwd_smem_bytes(d: usize) -> u32 {
+    (DEC_NT + d as u32) * 4
+}
+
+/// Shared memory (bytes) for `wan_rmsnorm_rope3d_bwd_*`: `(DEC_NT + 2 * D) * 4`.
+pub fn wan_rmsnorm_rope3d_bwd_smem_bytes(d: usize) -> u32 {
+    (DEC_NT + 2 * d as u32) * 4
+}
+
+/// CPU FP32 reference for whole-dim `WanRMSNorm(D)` + interleaved 3D-M RoPE forward (`K2`).
+/// Returns `(y [rows * D], inv_rms [rows])`.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_wan_rmsnorm_rope3d_fwd_f32(
+    x: &[f32],
+    w: Option<&[f32]>,
+    cos_tab: &[f32],
+    sin_tab: &[f32],
+    b: usize,
+    t: usize,
+    d: usize,
+    head_dim: usize,
+    eps: f32,
+    plus_one: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let rows = b * t;
+    let mut y = vec![0f32; rows * d];
+    let mut inv_rms_out = vec![0f32; rows];
+    if rows == 0 || d == 0 || head_dim < 2 {
+        return (y, inv_rms_out);
+    }
+    let half_d = d / 2;
+    let half_hd = head_dim / 2;
+    let mut zbuf = vec![0f32; d];
+    for row in 0..rows {
+        let base = row * d;
+        let sq: f64 = x[base..base + d].iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let inv_rms = (1.0 / (sq / d as f64 + eps as f64).sqrt()) as f32;
+        inv_rms_out[row] = inv_rms;
+        for c in 0..d {
+            let wf = w.map_or(1.0, |wv| if plus_one { 1.0 + wv[c] } else { wv[c] });
+            zbuf[c] = (x[base + c] * inv_rms) * wf;
+        }
+        let cs_base = row * half_hd;
+        for pair in 0..half_d {
+            let in_hp = pair % half_hd;
+            let cv = cos_tab[cs_base + in_hp];
+            let sv = sin_tab[cs_base + in_hp];
+            let z0 = zbuf[2 * pair];
+            let z1 = zbuf[2 * pair + 1];
+            y[base + 2 * pair] = z0 * cv - z1 * sv;
+            y[base + 2 * pair + 1] = z1 * cv + z0 * sv;
+        }
+    }
+    (y, inv_rms_out)
+}
+
+/// CPU FP32 reference for fused whole-dim `WanRMSNorm(D)` + interleaved 3D-M RoPE backward (`K7`).
+/// Returns `(dx [rows * D], dw [D])`.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_wan_rmsnorm_rope3d_bwd_f32(
+    dy: &[f32],
+    x: &[f32],
+    w: Option<&[f32]>,
+    cos_tab: &[f32],
+    sin_tab: &[f32],
+    b: usize,
+    t: usize,
+    d: usize,
+    head_dim: usize,
+    eps: f32,
+    plus_one: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let rows = b * t;
+    let mut dx = vec![0f32; rows * d];
+    let mut dw = vec![0f32; d];
+    if rows == 0 || d == 0 || head_dim < 2 {
+        return (dx, dw);
+    }
+    let half_d = d / 2;
+    let half_hd = head_dim / 2;
+    let mut dzbuf = vec![0f32; d];
+    for row in 0..rows {
+        let base = row * d;
+        let cs_base = row * half_hd;
+        for pair in 0..half_d {
+            let in_hp = pair % half_hd;
+            let cv = cos_tab[cs_base + in_hp];
+            let sv = sin_tab[cs_base + in_hp];
+            let gy0 = dy[base + 2 * pair];
+            let gy1 = dy[base + 2 * pair + 1];
+            dzbuf[2 * pair] = gy0 * cv + gy1 * sv;
+            dzbuf[2 * pair + 1] = gy1 * cv - gy0 * sv;
+        }
+        let sq: f64 = x[base..base + d].iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let inv_rms = (1.0 / (sq / d as f64 + eps as f64).sqrt()) as f32;
+        let mut dot_gx = 0.0f64;
+        for c in 0..d {
+            let wf = w.map_or(1.0, |wv| if plus_one { 1.0 + wv[c] } else { wv[c] });
+            dot_gx += (dzbuf[c] as f64) * (wf as f64) * (x[base + c] as f64);
+            dw[c] += dzbuf[c] * (x[base + c] * inv_rms);
+        }
+        let coeff = ((inv_rms as f64 * inv_rms as f64) / d as f64 * dot_gx) as f32;
+        for c in 0..d {
+            let wf = w.map_or(1.0, |wv| if plus_one { 1.0 + wv[c] } else { wv[c] });
+            dx[base + c] = inv_rms * (dzbuf[c] * wf - x[base + c] * coeff);
+        }
+    }
+    (dx, dw)
+}
+
 /// CPU FP32 reference for `SiluMul` supporting arbitrary row strides.
 pub fn cpu_silu_mul_f32(
     gate: &[f32],
